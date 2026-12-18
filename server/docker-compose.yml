@@ -1,0 +1,18 @@
+services:
+  family-quota-guard:
+    build:
+      context: ..
+      dockerfile: server/Dockerfile
+    container_name: family-quota-guard
+    restart: unless-stopped
+    ports:
+      - "8787:8787"
+    environment:
+      - QUOTA_HOST=0.0.0.0
+      - QUOTA_PORT=8787
+      - QUOTA_DATA_DIR=/data
+      # Optional: set fixed admin token / PIN on first boot
+      # - QUOTA_ADMIN_TOKEN=fqg_adm_your_secret_token
+      # - QUOTA_ADMIN_PIN=1234
+    volumes:
+      - ./data:/data

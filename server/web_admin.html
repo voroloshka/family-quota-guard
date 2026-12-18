@@ -1,0 +1,659 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Family Quota Guard — Админ-панель</title>
+  <style>
+    :root {
+      color-scheme: dark light;
+      --bg: #0f1217;
+      --bg2: #161b22;
+      --bg3: #1f2630;
+      --fg: #e6edf3;
+      --fg2: #8b949e;
+      --border: #2d333b;
+      --accent: #4c8dff;
+      --ok: #2ea043;
+      --warn: #d29922;
+      --danger: #f85149;
+      --radius: 10px;
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #f6f8fa;
+        --bg2: #ffffff;
+        --bg3: #eef1f5;
+        --fg: #1f2328;
+        --fg2: #59636e;
+        --border: #d0d7de;
+        --accent: #0969da;
+        --ok: #1a7f37;
+        --warn: #9a6700;
+        --danger: #cf222e;
+      }
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: var(--bg);
+      color: var(--fg);
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      font-size: 14px;
+      line-height: 1.45;
+      padding: 16px;
+    }
+    .wrap { max-width: 1180px; margin: 0 auto; }
+    .card {
+      background: var(--bg2);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px;
+      margin-bottom: 14px;
+    }
+    .row { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
+    .between { justify-content: space-between; }
+    h1 { font-size: 20px; font-weight: 700; }
+    h2 { font-size: 15px; font-weight: 600; margin-bottom: 10px; }
+    .muted { color: var(--fg2); font-size: 12.5px; }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--bg3);
+    }
+    .badge.ok { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 45%, transparent); }
+    .badge.warn { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 45%, transparent); }
+    .badge.danger { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, transparent); }
+    .btn {
+      background: var(--bg3);
+      color: var(--fg);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 7px 12px;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .btn:hover { border-color: var(--accent); }
+    .btn.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+    .btn.danger { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, transparent); }
+    .btn.sm { padding: 4px 9px; font-size: 12px; }
+    input, select, textarea {
+      background: var(--bg);
+      color: var(--fg);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 7px 10px;
+      font-size: 13px;
+      width: 100%;
+    }
+    label { display: block; font-size: 12px; color: var(--fg2); margin-bottom: 4px; }
+    .grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); }
+    .grid-2 { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); }
+    .bar-bg {
+      height: 8px;
+      background: var(--bg3);
+      border-radius: 999px;
+      overflow: hidden;
+      margin: 5px 0;
+    }
+    .bar-fill { height: 100%; background: var(--accent); transition: width .2s; }
+    .bar-fill.ok { background: var(--ok); }
+    .bar-fill.warn { background: var(--warn); }
+    .bar-fill.danger { background: var(--danger); }
+    .tabs { display: flex; gap: 6px; margin-bottom: 14px; flex-wrap: wrap; }
+    .tab {
+      background: var(--bg2);
+      color: var(--fg2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 14px;
+      cursor: pointer;
+      font-weight: 600;
+    }
+    .tab.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { color: var(--fg2); font-weight: 600; font-size: 12px; }
+    .modal-backdrop {
+      position: fixed; inset: 0; background: rgba(0,0,0,.6);
+      display: flex; align-items: center; justify-content: center; padding: 16px; z-index: 50;
+    }
+    .modal {
+      background: var(--bg2); border: 1px solid var(--border); border-radius: 12px;
+      max-width: 640px; width: 100%; max-height: 90vh; overflow-y: auto; padding: 18px;
+    }
+    .code {
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 12px; background: var(--bg); border: 1px solid var(--border);
+      padding: 8px 10px; border-radius: 6px; word-break: break-all;
+    }
+    .hidden { display: none !important; }
+    .login-box { max-width: 420px; margin: 60px auto; }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <div id="loginView" class="card login-box hidden">
+    <h1 style="margin-bottom:6px">Family Quota Guard</h1>
+    <p class="muted" style="margin-bottom:14px">Введите Admin-токен (из <code>admin-bootstrap.json</code>) или настроенный PIN-код администратора.</p>
+    <div style="margin-bottom:10px">
+      <label>Admin Token / PIN</label>
+      <input id="loginToken" type="password" placeholder="fqg_adm_... или PIN" />
+    </div>
+    <div id="loginErr" class="muted" style="color:var(--danger);margin-bottom:8px"></div>
+    <button class="btn primary" style="width:100%" onclick="doLogin()">Войти в панель администратора</button>
+  </div>
+
+  <div id="appView" class="hidden">
+    <div class="card">
+      <div class="row between">
+        <div>
+          <h1>Family Quota Guard · Админ-панель</h1>
+          <div class="muted" id="subSummary">Загрузка...</div>
+        </div>
+        <div class="row">
+          <button class="btn sm" onclick="loadOverview()">Обновить</button>
+          <button class="btn sm" onclick="openAddModal()">+ Добавить участника</button>
+          <button class="btn sm danger" onclick="doLogout()">Выйти</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="exhaustedBanner" class="card hidden" style="border-color:var(--danger)"></div>
+
+    <div class="grid" id="poolCards"></div>
+
+    <div class="tabs">
+      <button class="tab active" data-tab="accounts" onclick="setTab('accounts')">Участники семьи</button>
+      <button class="tab" data-tab="calibration" onclick="setTab('calibration')">Реальные лимиты и калибровка</button>
+      <button class="tab" data-tab="audit" onclick="setTab('audit')">Журнал событий</button>
+    </div>
+
+    <div id="tab-accounts" class="card">
+      <h2>Семейные аккаунты</h2>
+      <div style="overflow-x:auto">
+        <table>
+          <thead>
+            <tr>
+              <th>Участник</th>
+              <th>Gemini (5ч / 7д)</th>
+              <th>Claude / GPT (5ч / 7д)</th>
+              <th>Режим</th>
+              <th>Активность</th>
+              <th>Действия</th>
+            </tr>
+          </thead>
+          <tbody id="accountsBody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div id="tab-calibration" class="hidden">
+      <div class="grid-2">
+        <div class="card">
+          <h2>Тариф и политика по умолчанию</h2>
+          <div style="margin-bottom:10px">
+            <label>План подписки</label>
+            <select id="planSelect">
+              <option value="ultra_5x">Google AI Ultra (5x)</option>
+              <option value="ultra_20x">Google AI Ultra (20x)</option>
+              <option value="pro">Google AI Pro</option>
+              <option value="custom">Свой лимит (Custom)</option>
+            </select>
+          </div>
+          <div class="grid-2" style="margin-bottom:10px">
+            <div><label>Доля по умолчанию (%)</label><input id="defShare" type="number" min="1" max="100" step="1" /></div>
+            <div>
+              <label>Режим по умолчанию</label>
+              <select id="defMode">
+                <option value="hard_block">Жёсткая блокировка (100%)</option>
+                <option value="heavy_only_block">Блок только тяжёлых моделей</option>
+                <option value="warn_only">Только предупреждения</option>
+              </select>
+            </div>
+          </div>
+          <div class="grid-2" style="margin-bottom:10px">
+            <div>
+              <label>Поведение при офлайне клиента</label>
+              <select id="defOffline">
+                <option value="use_cache">Локальный кэш (рекомендуется)</option>
+                <option value="fail_closed">Блокировать без сервера</option>
+                <option value="fail_open">Разрешать без сервера</option>
+              </select>
+            </div>
+            <div><label>Новый Admin PIN (опционально)</label><input id="newAdminPin" type="password" placeholder="Оставьте пустым, чтобы не менять" /></div>
+          </div>
+          <div style="margin-bottom:10px">
+            <label class="row" style="gap:8px;margin:0"><input id="autoCalChk" type="checkbox" style="width:auto" /> Автокалибровка при реальном лимите Google (429 / RESOURCE_EXHAUSTED)</label>
+          </div>
+          <button class="btn primary" onclick="saveSubscriptionSettings()">Сохранить настройки</button>
+        </div>
+
+        <div class="card">
+          <h2>Калибровка по реальному остатку (Settings / /usage)</h2>
+          <p class="muted" style="margin-bottom:8px">Дельта-калибровка учитывает историю замеров и автоматически выравнивает смещение (<code>baselineOffset</code>) текущего цикла.</p>
+          <div id="calStatusRow" class="row" style="gap:6px;margin-bottom:10px"></div>
+          <div style="margin-bottom:8px">
+            <label>Вставить текст из <code>agy /usage</code> (авторазбор)</label>
+            <textarea id="usagePaste" rows="3" placeholder="Gemini: 72% remaining (resets in 3h 40m)&#10;Claude: 85% remaining (resets in 4h 15m)"></textarea>
+            <div class="row" style="margin-top:6px">
+              <button class="btn sm primary" onclick="applyUsageText()">Распознать и откалибровать</button>
+            </div>
+          </div>
+          <hr style="border:none;border-top:1px solid var(--border);margin:12px 0" />
+          <div class="grid-2" style="margin-bottom:8px">
+            <div>
+              <label>Пул</label>
+              <select id="calBucket">
+                <option value="gemini">Gemini</option>
+                <option value="claudeGpt">Claude / GPT</option>
+              </select>
+            </div>
+            <div><label>Остаток 5ч (%)</label><input id="calRem5" type="number" min="0" max="99.9" step="0.1" placeholder="напр. 72" /></div>
+            <div><label>Сброс 5ч (напр. 3ч 40м)</label><input id="calRes5" placeholder="3ч 40м" /></div>
+            <div><label>Остаток 7д (%)</label><input id="calRem7" type="number" min="0" max="99.9" step="0.1" placeholder="напр. 88" /></div>
+            <div><label>Сброс 7д (напр. 4д 2ч)</label><input id="calRes7" placeholder="4д 2ч" /></div>
+          </div>
+          <div class="row">
+            <button class="btn sm primary" onclick="applyManualCalibration()">Откалибровать пул</button>
+            <button class="btn sm" onclick="resetCycle('5h')">Сброс якоря 5ч</button>
+            <button class="btn sm" onclick="resetCycle('7d')">Сброс якоря 7д</button>
+            <button class="btn sm danger" onclick="resetAllCalibration()">Сбросить калибровку</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div id="tab-audit" class="card hidden">
+      <h2>Журнал событий (последние 50)</h2>
+      <div style="overflow-x:auto">
+        <table>
+          <thead><tr><th>Время (UTC)</th><th>Аккаунт</th><th>Событие</th><th>Детали</th></tr></thead>
+          <tbody id="auditBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Modal -->
+<div id="modalBackdrop" class="modal-backdrop hidden">
+  <div class="modal" id="modalContent"></div>
+</div>
+
+<script>
+const STORAGE_KEY = 'fqg_admin_cred';
+let state = { overview: null, tab: 'accounts' };
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function fmtDur(sec) {
+  sec = Math.max(0, Math.floor(sec || 0));
+  if (!sec) return '—';
+  const d = Math.floor(sec / 86400), h = Math.floor((sec % 86400) / 3600), m = Math.floor((sec % 3600) / 60);
+  return [d ? d+'д' : '', h ? h+'ч' : '', (m || (!d && !h)) ? m+'м' : ''].filter(Boolean).join(' ');
+}
+function barClass(pct) {
+  if (pct >= 100) return 'danger';
+  if (pct >= 80) return 'warn';
+  return 'ok';
+}
+function modeLabel(m) {
+  return { hard_block: 'Жёсткий блок', heavy_only_block: 'Только лёгкие', warn_only: 'Предупреждения' }[m] || m;
+}
+function getCred() { return sessionStorage.getItem(STORAGE_KEY) || ''; }
+
+async function api(path, opts = {}) {
+  const headers = { 'Content-Type': 'application/json', 'X-Admin-Token': getCred(), ...(opts.headers || {}) };
+  const res = await fetch(path, { ...opts, headers });
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 401) {
+    sessionStorage.removeItem(STORAGE_KEY);
+    showLogin('Сессия истекла или неверный токен');
+    throw new Error('Unauthorized');
+  }
+  if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+  return data;
+}
+
+function showLogin(errMsg = '') {
+  document.getElementById('loginView').classList.remove('hidden');
+  document.getElementById('appView').classList.add('hidden');
+  document.getElementById('loginErr').textContent = errMsg;
+}
+
+async function doLogin() {
+  const val = document.getElementById('loginToken').value.trim();
+  if (!val) return;
+  sessionStorage.setItem(STORAGE_KEY, val);
+  try {
+    const data = await api('/api/v1/admin/verify', { method: 'POST', body: '{}' });
+    state.overview = data.overview;
+    document.getElementById('loginView').classList.add('hidden');
+    document.getElementById('appView').classList.remove('hidden');
+    renderAll();
+  } catch (e) {
+    showLogin('Неверный Admin Token или PIN');
+  }
+}
+function doLogout() {
+  sessionStorage.removeItem(STORAGE_KEY);
+  showLogin('');
+}
+
+async function loadOverview() {
+  const data = await api('/api/v1/admin/overview');
+  state.overview = data.overview;
+  renderAll();
+}
+
+function setTab(t) {
+  state.tab = t;
+  document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b.dataset.tab === t));
+  ['accounts', 'calibration', 'audit'].forEach(k => {
+    document.getElementById('tab-' + k).classList.toggle('hidden', k !== t);
+  });
+}
+
+function renderAll() {
+  const ov = state.overview;
+  if (!ov) return;
+  const sub = ov.subscription || {};
+  const defs = ov.defaults || {};
+  document.getElementById('subSummary').textContent =
+    `План: ${sub.planLabel || sub.plan} · Аккаунтов: ${(ov.accounts || []).length} · Калибровка: ${sub.calibrated ? 'Да' : 'Базовая'}`;
+
+  const alertEl = document.getElementById('exhaustedBanner');
+  if (sub.lastExhaustedAlert) {
+    const al = sub.lastExhaustedAlert;
+    alertEl.classList.remove('hidden');
+    alertEl.innerHTML = `<div class="row between"><div><strong>Зафиксирован реальный лимит на сервере Google</strong> (${esc(al.bucket)}, ${esc(al.rawModel)}, семья израсходовала ${al.observed5hUnits}u / 5ч)</div><button class="btn sm primary" onclick="applyObserved100('${esc(al.bucket)}')">Калибровать как 100%</button></div>`;
+  } else {
+    alertEl.classList.add('hidden');
+  }
+
+  const fp = ov.familyPool || {};
+  const cards = [
+    ['Gemini · 5 часов', fp.gemini?.session5h],
+    ['Gemini · 7 дней', fp.gemini?.weekly7d],
+    ['Claude/GPT · 5 часов', fp.claudeGpt?.session5h],
+    ['Claude/GPT · 7 дней', fp.claudeGpt?.weekly7d],
+  ];
+  document.getElementById('poolCards').innerHTML = cards.map(([title, w]) => {
+    if (!w) return '';
+    const pct = Math.min(100, w.familyPct || 0);
+    return `<div class="card">
+      <div class="muted">${esc(title)}</div>
+      <div class="row between" style="margin-top:4px"><strong style="font-size:20px">${w.familyRemainingPct}% ост.</strong><span class="muted">${w.familyUsedUnits} / ${w.familyLimitUnits} u</span></div>
+      <div class="bar-bg"><div class="bar-fill ${barClass(pct)}" style="width:${pct}%"></div></div>
+      <div class="muted">Сброс: ${fmtDur(w.resetInSec)} · Вызовов: ${w.familyCalls}</div>
+    </div>`;
+  }).join('');
+
+  const tbody = document.getElementById('accountsBody');
+  tbody.innerHTML = (ov.accounts || []).map(a => {
+    const g5 = a.gemini.session5h, g7 = a.gemini.weekly7d;
+    const c5 = a.claudeGpt.session5h, c7 = a.claudeGpt.weekly7d;
+    return `<tr>
+      <td>
+        <strong>${esc(a.displayName)}</strong> ${a.isAdmin ? '<span class="badge">Admin</span>' : ''}
+        ${!a.enabled ? '<span class="badge danger">Отключён</span>' : ''}
+        <div class="muted">${esc(a.id)} · ${esc(a.tokenPreview)}</div>
+      </td>
+      <td>
+        <div>5ч: <strong>${g5.personalPct}%</strong> от ${a.gemini5hPct}% <span class="muted">(${g5.usedUnits}/${g5.personalLimitUnits}u)</span></div>
+        <div class="bar-bg"><div class="bar-fill ${barClass(g5.personalPct)}" style="width:${Math.min(100,g5.personalPct)}%"></div></div>
+        <div class="muted">7д: ${g7.personalPct}% от ${a.gemini7dPct}%</div>
+      </td>
+      <td>
+        <div>5ч: <strong>${c5.personalPct}%</strong> от ${a.claude5hPct}% <span class="muted">(${c5.usedUnits}/${c5.personalLimitUnits}u)</span></div>
+        <div class="bar-bg"><div class="bar-fill ${barClass(c5.personalPct)}" style="width:${Math.min(100,c5.personalPct)}%"></div></div>
+        <div class="muted">7д: ${c7.personalPct}% от ${a.claude7dPct}%</div>
+      </td>
+      <td><span class="badge ${a.enforcementMode==='hard_block'?'danger':a.enforcementMode==='heavy_only_block'?'warn':'ok'}">${modeLabel(a.enforcementMode)}</span></td>
+      <td class="muted">${a.lastSeenAt ? esc(a.lastSeenAt.slice(0,19).replace('T',' ')) : '—'}<br>${esc(a.lastHostname || '')} ${esc(a.lastModel || '')}</td>
+      <td>
+        <div class="row" style="gap:6px">
+          <button class="btn sm" onclick="openEditModal('${esc(a.id)}')">Настроить</button>
+          <button class="btn sm" onclick="toggleAccount('${esc(a.id)}', ${!a.enabled})">${a.enabled ? 'Пауза' : 'Вкл'}</button>
+        </div>
+      </td>
+    </tr>`;
+  }).join('');
+
+  document.getElementById('planSelect').value = sub.plan || 'ultra_5x';
+  document.getElementById('defShare').value = defs.defaultSharePct ?? 50;
+  document.getElementById('defMode').value = defs.defaultEnforcementMode || 'hard_block';
+  document.getElementById('defOffline').value = defs.offlineBehavior || 'use_cache';
+  const autoCalEl = document.getElementById('autoCalChk');
+  if (autoCalEl) autoCalEl.checked = sub.autoCalibrateOnExhausted ?? true;
+  const calRow = document.getElementById('calStatusRow');
+  if (calRow) {
+    const g5 = fp.gemini?.session5h, c5 = fp.claudeGpt?.session5h;
+    calRow.innerHTML = `<span class="badge">Gemini 5ч: точность ${g5?.confidence ?? 0}% (${g5?.sampleCount ?? 0} зам.)</span>` +
+      `<span class="badge">Claude 5ч: точность ${c5?.confidence ?? 0}% (${c5?.sampleCount ?? 0} зам.)</span>` +
+      ((g5?.baselineOffsetUnits > 0 || c5?.baselineOffsetUnits > 0) ? `<span class="badge warn">Смещение: G +${g5?.baselineOffsetUnits ?? 0}u · C +${c5?.baselineOffsetUnits ?? 0}u</span>` : '');
+  }
+
+  document.getElementById('auditBody').innerHTML = (ov.auditLog || []).map(ev =>
+    `<tr><td class="muted">${esc(ev.ts.slice(0,19).replace('T',' '))}</td><td>${esc(ev.accountId || '—')}</td><td><span class="badge">${esc(ev.eventType)}</span></td><td class="muted">${esc(JSON.stringify(ev.details))}</td></tr>`
+  ).join('');
+}
+
+function closeModal() { document.getElementById('modalBackdrop').classList.add('hidden'); }
+function showModal(html) {
+  document.getElementById('modalContent').innerHTML = html;
+  document.getElementById('modalBackdrop').classList.remove('hidden');
+}
+
+function openAddModal() {
+  showModal(`
+    <h2>Добавить участника семьи</h2>
+    <div style="margin-bottom:10px"><label>Имя</label><input id="addName" placeholder="Например: Брат / Сын / Жена" /></div>
+    <div class="grid-2" style="margin-bottom:10px">
+      <div><label>Доля Gemini 5ч (%)</label><input id="addG5" type="number" value="50" min="1" max="100" /></div>
+      <div><label>Доля Gemini 7д (%)</label><input id="addG7" type="number" value="50" min="1" max="100" /></div>
+      <div><label>Доля Claude 5ч (%)</label><input id="addC5" type="number" value="50" min="1" max="100" /></div>
+      <div><label>Доля Claude 7д (%)</label><input id="addC7" type="number" value="50" min="1" max="100" /></div>
+    </div>
+    <div style="margin-bottom:12px">
+      <label>Режим при достижении 100% лимита</label>
+      <select id="addMode">
+        <option value="hard_block">Жёсткая блокировка (100%)</option>
+        <option value="heavy_only_block">Блок только тяжёлых моделей (оставить Flash/Hydrogen)</option>
+        <option value="warn_only">Только предупреждения</option>
+      </select>
+    </div>
+    <div class="row between">
+      <button class="btn" onclick="closeModal()">Отмена</button>
+      <button class="btn primary" onclick="submitAddAccount()">Создать</button>
+    </div>
+  `);
+}
+
+async function submitAddAccount() {
+  const payload = {
+    displayName: document.getElementById('addName').value.trim(),
+    gemini5hPct: Number(document.getElementById('addG5').value),
+    gemini7dPct: Number(document.getElementById('addG7').value),
+    claude5hPct: Number(document.getElementById('addC5').value),
+    claude7dPct: Number(document.getElementById('addC7').value),
+    enforcementMode: document.getElementById('addMode').value,
+  };
+  const data = await api('/api/v1/admin/accounts', { method: 'POST', body: JSON.stringify(payload) });
+  state.overview = data.overview;
+  renderAll();
+  const cmd = `powershell -ExecutionPolicy Bypass -File .\\install-windows.ps1 -ServerUrl "${location.origin}" -AccountToken "${data.accountToken}"`;
+  showModal(`
+    <h2>Участник создан</h2>
+    <p class="muted" style="margin-bottom:8px">Скопируйте токен сейчас — повторно он не отображается:</p>
+    <div class="code" style="margin-bottom:10px">${esc(data.accountToken)}</div>
+    <label>Команда установки на ПК участника (Windows):</label>
+    <div class="code" style="margin-bottom:12px">${esc(cmd)}</div>
+    <button class="btn primary" onclick="closeModal()">Готово</button>
+  `);
+}
+
+function openEditModal(id) {
+  const a = (state.overview?.accounts || []).find(x => x.id === id);
+  if (!a) return;
+  showModal(`
+    <h2>Настройка: ${esc(a.displayName)}</h2>
+    <div style="margin-bottom:10px"><label>Имя</label><input id="edName" value="${esc(a.displayName)}" /></div>
+    <div class="grid-2" style="margin-bottom:10px">
+      <div><label>Gemini 5ч (% от Ultra)</label><input id="edG5" type="number" value="${a.gemini5hPct}" min="0" max="100" step="1" /></div>
+      <div><label>Gemini 7д (% от Ultra)</label><input id="edG7" type="number" value="${a.gemini7dPct}" min="0" max="100" step="1" /></div>
+      <div><label>Claude/GPT 5ч (% от Ultra)</label><input id="edC5" type="number" value="${a.claude5hPct}" min="0" max="100" step="1" /></div>
+      <div><label>Claude/GPT 7д (% от Ultra)</label><input id="edC7" type="number" value="${a.claude7dPct}" min="0" max="100" step="1" /></div>
+    </div>
+    <div class="grid-2" style="margin-bottom:10px">
+      <div>
+        <label>Режим ограничения</label>
+        <select id="edMode">
+          <option value="hard_block" ${a.enforcementMode==='hard_block'?'selected':''}>Жёсткая блокировка</option>
+          <option value="heavy_only_block" ${a.enforcementMode==='heavy_only_block'?'selected':''}>Блок только тяжёлых моделей</option>
+          <option value="warn_only" ${a.enforcementMode==='warn_only'?'selected':''}>Только предупреждения</option>
+        </select>
+      </div>
+      <div>
+        <label>Блокировать тяжёлых субагентов</label>
+        <select id="edSub"><option value="1" ${a.blockHeavySubagents?'selected':''}>Да</option><option value="0" ${!a.blockHeavySubagents?'selected':''}>Нет</option></select>
+      </div>
+    </div>
+    <div class="grid-2" style="margin-bottom:12px">
+      <div><label>Порог предупреждения 1 (%)</label><input id="edW1" type="number" value="${a.warnPct1}" min="1" max="99" /></div>
+      <div><label>Порог предупреждения 2 (%)</label><input id="edW2" type="number" value="${a.warnPct2}" min="1" max="99" /></div>
+    </div>
+    <div class="row between" style="margin-bottom:10px">
+      <div class="row" style="gap:6px">
+        <button class="btn sm" onclick="resetAccUsage('${esc(a.id)}')">Сбросить счётчик</button>
+        <button class="btn sm" onclick="rotateAccToken('${esc(a.id)}')">Новый токен</button>
+        ${!a.isAdmin ? `<button class="btn sm danger" onclick="deleteAcc('${esc(a.id)}')">Удалить</button>` : ''}
+      </div>
+      <div class="row" style="gap:6px">
+        <button class="btn" onclick="closeModal()">Отмена</button>
+        <button class="btn primary" onclick="submitEditAccount('${esc(a.id)}')">Сохранить</button>
+      </div>
+    </div>
+  `);
+}
+
+async function submitEditAccount(id) {
+  const payload = {
+    displayName: document.getElementById('edName').value.trim(),
+    gemini5hPct: Number(document.getElementById('edG5').value),
+    gemini7dPct: Number(document.getElementById('edG7').value),
+    claude5hPct: Number(document.getElementById('edC5').value),
+    claude7dPct: Number(document.getElementById('edC7').value),
+    enforcementMode: document.getElementById('edMode').value,
+    blockHeavySubagents: document.getElementById('edSub').value === '1',
+    warnPct1: Number(document.getElementById('edW1').value),
+    warnPct2: Number(document.getElementById('edW2').value),
+  };
+  const data = await api(`/api/v1/admin/accounts/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(payload) });
+  state.overview = data.overview;
+  closeModal();
+  renderAll();
+}
+
+async function toggleAccount(id, enabled) {
+  const data = await api(`/api/v1/admin/accounts/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify({ enabled }) });
+  state.overview = data.overview;
+  renderAll();
+}
+async function resetAccUsage(id) {
+  const data = await api(`/api/v1/admin/accounts/${encodeURIComponent(id)}/reset-usage`, { method: 'POST', body: '{"bucket":"both"}' });
+  state.overview = data.overview;
+  closeModal();
+  renderAll();
+}
+async function rotateAccToken(id) {
+  const data = await api(`/api/v1/admin/accounts/${encodeURIComponent(id)}/rotate-token`, { method: 'POST', body: '{}' });
+  showModal(`<h2>Новый токен для ${esc(id)}</h2><div class="code" style="margin:10px 0">${esc(data.accountToken)}</div><button class="btn primary" onclick="closeModal();loadOverview()">Закрыть</button>`);
+}
+async function deleteAcc(id) {
+  if (!confirm(`Удалить аккаунт ${id}?`)) return;
+  const data = await api(`/api/v1/admin/accounts/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  state.overview = data.overview;
+  closeModal();
+  renderAll();
+}
+
+async function saveSubscriptionSettings() {
+  const payload = {
+    plan: document.getElementById('planSelect').value,
+    autoCalibrateOnExhausted: document.getElementById('autoCalChk').checked,
+    defaults: {
+      defaultSharePct: Number(document.getElementById('defShare').value),
+      defaultEnforcementMode: document.getElementById('defMode').value,
+      offlineBehavior: document.getElementById('defOffline').value,
+    },
+  };
+  const pin = document.getElementById('newAdminPin').value.trim();
+  if (pin) payload.newAdminPin = pin;
+  const data = await api('/api/v1/admin/subscription', { method: 'PATCH', body: JSON.stringify(payload) });
+  state.overview = data.overview;
+  document.getElementById('newAdminPin').value = '';
+  renderAll();
+  alert('Настройки сохранены');
+}
+
+async function applyUsageText() {
+  const text = document.getElementById('usagePaste').value;
+  if (!text.trim()) return;
+  const data = await api('/api/v1/admin/calibrate', { method: 'POST', body: JSON.stringify({ usageText: text }) });
+  state.overview = data.overview;
+  renderAll();
+  alert('Калибровка применена');
+}
+async function applyManualCalibration() {
+  const payload = { bucket: document.getElementById('calBucket').value };
+  const r5 = document.getElementById('calRem5').value.trim();
+  const r7 = document.getElementById('calRem7').value.trim();
+  const t5 = document.getElementById('calRes5').value.trim();
+  const t7 = document.getElementById('calRes7').value.trim();
+  if (r5 !== '') payload.remaining5hPct = Number(r5);
+  if (r7 !== '') payload.remaining7dPct = Number(r7);
+  if (t5 !== '') payload.reset5hText = t5;
+  if (t7 !== '') payload.reset7dText = t7;
+  const data = await api('/api/v1/admin/calibrate', { method: 'POST', body: JSON.stringify(payload) });
+  state.overview = data.overview;
+  renderAll();
+}
+async function resetAllCalibration() {
+  const data = await api('/api/v1/admin/calibrate', { method: 'POST', body: JSON.stringify({ resetCalibration: true }) });
+  state.overview = data.overview;
+  renderAll();
+}
+async function applyObserved100(bucket) {
+  const data = await api('/api/v1/admin/calibrate', { method: 'POST', body: JSON.stringify({ bucket, remaining5hPct: 0 }) });
+  state.overview = data.overview;
+  renderAll();
+}
+async function resetCycle(win) {
+  const bucket = document.getElementById('calBucket').value;
+  const data = await api('/api/v1/admin/calibrate', { method: 'POST', body: JSON.stringify({ bucket, resetAnchorWindow: win }) });
+  state.overview = data.overview;
+  renderAll();
+}
+
+(async function init() {
+  if (getCred()) {
+    try {
+      const data = await api('/api/v1/admin/overview');
+      state.overview = data.overview;
+      document.getElementById('appView').classList.remove('hidden');
+      renderAll();
+      return;
+    } catch {}
+  }
+  showLogin('');
+})();
+</script>
+</body>
+</html>

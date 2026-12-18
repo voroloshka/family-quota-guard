@@ -1,0 +1,9 @@
+﻿name = "family-quota-guard"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "family-quota-guard-db"
+database_id = "5dcc050b-9912-4946-a37c-4bfc904a433e"
+

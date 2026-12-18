@@ -1,0 +1,14 @@
+{
+  "name": "family-quota-guard-cf",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/sync_web_admin.mjs",
+    "dev": "node scripts/sync_web_admin.mjs && wrangler dev --local",
+    "deploy": "node scripts/sync_web_admin.mjs && wrangler deploy"
+  },
+  "devDependencies": {
+    "wrangler": "^4.14.0"
+  }
+}

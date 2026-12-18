@@ -1,0 +1,43 @@
+{
+  "family-quota-guard-pre-invocation": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python hooks\\quota_hook.py pre_invocation",
+        "timeout": 8
+      }
+    ]
+  },
+  "family-quota-guard-post-invocation": {
+    "PostInvocation": [
+      {
+        "type": "command",
+        "command": "python hooks\\quota_hook.py post_invocation",
+        "timeout": 8
+      }
+    ]
+  },
+  "family-quota-guard-stop": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python hooks\\quota_hook.py stop",
+        "timeout": 8
+      }
+    ]
+  },
+  "family-quota-guard-subagent-gate": {
+    "PreToolUse": [
+      {
+        "matcher": "invoke_subagent",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python hooks\\quota_hook.py pre_tool_use",
+            "timeout": 8
+          }
+        ]
+      }
+    ]
+  }
+}
