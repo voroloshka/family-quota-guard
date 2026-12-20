@@ -146,15 +146,45 @@ class QuotaRequestHandler(BaseHTTPRequestHandler):
             acc = self._require_account()
             if not acc:
                 return
-            events = body.get("events") or []
-            if isinstance(events, list) and events:
-                self.db.ingest_events(acc["id"], events)
+            device_id = str(body.get("deviceId") or "")
+            device_name = str(body.get("deviceName") or "")
             hostname = str(body.get("hostname") or "")
+            platform_name = str(body.get("platform") or "")
+            plugin_ver = str(body.get("pluginVersion") or "")
             model_name = str(body.get("modelName") or "")
             is_sub_heavy = bool(body.get("isSubagentHeavy", False))
-            self.db.touch_account(acc["id"], hostname, model_name)
+
+            events = body.get("events") or []
+            if isinstance(events, list) and events:
+                self.db.ingest_events(acc["id"], events, device_id=device_id, hostname=hostname)
+
+            dev_enabled = self.db.touch_device(
+                acc["id"],
+                device_id=device_id,
+                device_name=device_name,
+                hostname=hostname,
+                platform=platform_name,
+                plugin_version=plugin_ver,
+                model_name=model_name,
+            )
+
+            if isinstance(body.get("lsSnapshot"), dict):
+                self.db.apply_ls_snapshot(acc, body["lsSnapshot"])
+
             status = self.db.build_account_status(acc)
-            decision = evaluate_policy(status, model_name, is_sub_heavy)
+            if not dev_enabled:
+                decision = {
+                    "action": "block",
+                    "bucket": "gemini",
+                    "window": None,
+                    "usedPctOfPersonal": 100.0,
+                    "usedPctOfPlan": 0.0,
+                    "resetInSec": 0,
+                    "thresholdBucket": "device_disabled",
+                    "reason": f"⛔ Устройство «{device_name or hostname or device_id}» отключено администратором.",
+                }
+            else:
+                decision = evaluate_policy(status, model_name, is_sub_heavy)
             self._send_json(
                 200,
                 {
@@ -289,6 +319,16 @@ class QuotaRequestHandler(BaseHTTPRequestHandler):
             if not self._require_admin():
                 return
             parts = [p for p in path.split("/") if p]
+            if len(parts) == 7 and parts[5] == "devices":
+                acc_id = parts[4]
+                dev_id = parts[6]
+                try:
+                    account = self.db.update_device(acc_id, dev_id, body)
+                except KeyError as exc:
+                    self._send_json(404, {"error": str(exc)})
+                    return
+                self._send_json(200, {"ok": True, "account": account, "overview": self.db.build_admin_overview()})
+                return
             if len(parts) != 5:
                 self._send_json(400, {"error": "Invalid account path"})
                 return
@@ -309,6 +349,16 @@ class QuotaRequestHandler(BaseHTTPRequestHandler):
             if not self._require_admin():
                 return
             parts = [p for p in path.split("/") if p]
+            if len(parts) == 7 and parts[5] == "devices":
+                acc_id = parts[4]
+                dev_id = parts[6]
+                try:
+                    account = self.db.delete_device(acc_id, dev_id)
+                except KeyError as exc:
+                    self._send_json(404, {"error": str(exc)})
+                    return
+                self._send_json(200, {"ok": True, "account": account, "overview": self.db.build_admin_overview()})
+                return
             if len(parts) != 5:
                 self._send_json(400, {"error": "Invalid account path"})
                 return

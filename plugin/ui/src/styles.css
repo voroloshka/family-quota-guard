@@ -47,9 +47,14 @@ body {
   height: 7px; background: var(--color-background-tertiary, #252b35);
   border-radius: 999px; overflow: hidden; margin: 5px 0;
 }
+.bar-bg.sm { height: 5px; margin: 3px 0; }
 .bar-fill { height: 100%; background: #22c55e; transition: width .2s; }
 .bar-fill.warn { background: #eab308; }
 .bar-fill.danger { background: #ef4444; }
+.pill.live { color: #38bdf8; border-color: rgba(56, 189, 248, 0.35); }
+.w-block { margin-bottom: 5px; }
+.w-block:last-child { margin-bottom: 0; }
+details summary { cursor: pointer; font-weight: 600; font-size: 12px; color: var(--color-text-secondary, #9aa1ad); }
 .pill {
   display: inline-block; padding: 2px 7px; border-radius: 999px;
   font-size: 11px; font-weight: 600;

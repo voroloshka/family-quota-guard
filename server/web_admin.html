@@ -387,9 +387,10 @@ function renderAll() {
   document.getElementById('poolCards').innerHTML = cards.map(([title, w]) => {
     if (!w) return '';
     const pct = Math.min(100, w.familyPct || 0);
+    const liveBadge = w.quotaSource === 'google_ls' ? '<span class="badge ok">Google Live</span>' : '<span class="badge">Трекер</span>';
     return `<div class="card">
-      <div class="muted">${esc(title)}</div>
-      <div class="row between" style="margin-top:4px"><strong style="font-size:20px">${w.familyRemainingPct}% ост.</strong><span class="muted">${w.familyUsedUnits} / ${w.familyLimitUnits} u</span></div>
+      <div class="row between"><span class="muted">${esc(title)}</span>${liveBadge}</div>
+      <div class="row between" style="margin-top:4px"><strong style="font-size:20px">${w.familyPct}% исп.</strong><span class="muted">${w.familyRemainingPct}% ост. · ${w.familyUsedUnits}/${w.familyLimitUnits}u</span></div>
       <div class="bar-bg"><div class="bar-fill ${barClass(pct)}" style="width:${pct}%"></div></div>
       <div class="muted">Сброс: ${fmtDur(w.resetInSec)} · Вызовов: ${w.familyCalls}</div>
     </div>`;
@@ -399,24 +400,33 @@ function renderAll() {
   tbody.innerHTML = (ov.accounts || []).map(a => {
     const g5 = a.gemini.session5h, g7 = a.gemini.weekly7d;
     const c5 = a.claudeGpt.session5h, c7 = a.claudeGpt.weekly7d;
+    const devs = a.devices || [];
+    const devHtml = devs.length
+      ? devs.map(d => `<span class="badge ${d.enabled?'':'danger'}" title="${esc(d.deviceId)}">${esc(d.deviceName || d.hostname)} (${d.gemini5h?.planPct ?? 0}%/${d.gemini7d?.planPct ?? 0}%)</span>`).join(' ')
+      : `<span class="muted">${esc(a.lastHostname || '—')}</span>`;
     return `<tr>
       <td>
         <strong>${esc(a.displayName)}</strong> ${a.isAdmin ? '<span class="badge">Admin</span>' : ''}
         ${!a.enabled ? '<span class="badge danger">Отключён</span>' : ''}
-        <div class="muted">${esc(a.id)} · ${esc(a.tokenPreview)}</div>
+        <div class="muted">${esc(a.id)} · ${esc(a.tokenPreview)} · ${devs.length} ПК</div>
       </td>
       <td>
-        <div>5ч: <strong>${g5.personalPct}%</strong> от ${a.gemini5hPct}% <span class="muted">(${g5.usedUnits}/${g5.personalLimitUnits}u)</span></div>
+        <div>5ч: <strong>${g5.planPct}%</strong> из ${a.gemini5hPct}% общей <span class="muted">(${g5.personalPct}% личн. · ${g5.usedUnits}u)</span></div>
         <div class="bar-bg"><div class="bar-fill ${barClass(g5.personalPct)}" style="width:${Math.min(100,g5.personalPct)}%"></div></div>
-        <div class="muted">7д: ${g7.personalPct}% от ${a.gemini7dPct}%</div>
+        <div>7д: <strong>${g7.planPct}%</strong> из ${a.gemini7dPct}% общей <span class="muted">(${g7.personalPct}% личн. · ${g7.usedUnits}u)</span></div>
+        <div class="bar-bg"><div class="bar-fill ${barClass(g7.personalPct)}" style="width:${Math.min(100,g7.personalPct)}%"></div></div>
       </td>
       <td>
-        <div>5ч: <strong>${c5.personalPct}%</strong> от ${a.claude5hPct}% <span class="muted">(${c5.usedUnits}/${c5.personalLimitUnits}u)</span></div>
+        <div>5ч: <strong>${c5.planPct}%</strong> из ${a.claude5hPct}% общей <span class="muted">(${c5.personalPct}% личн. · ${c5.usedUnits}u)</span></div>
         <div class="bar-bg"><div class="bar-fill ${barClass(c5.personalPct)}" style="width:${Math.min(100,c5.personalPct)}%"></div></div>
-        <div class="muted">7д: ${c7.personalPct}% от ${a.claude7dPct}%</div>
+        <div>7д: <strong>${c7.planPct}%</strong> из ${a.claude7dPct}% общей <span class="muted">(${c7.personalPct}% личн. · ${c7.usedUnits}u)</span></div>
+        <div class="bar-bg"><div class="bar-fill ${barClass(c7.personalPct)}" style="width:${Math.min(100,c7.personalPct)}%"></div></div>
       </td>
       <td><span class="badge ${a.enforcementMode==='hard_block'?'danger':a.enforcementMode==='heavy_only_block'?'warn':'ok'}">${modeLabel(a.enforcementMode)}</span></td>
-      <td class="muted">${a.lastSeenAt ? esc(a.lastSeenAt.slice(0,19).replace('T',' ')) : '—'}<br>${esc(a.lastHostname || '')} ${esc(a.lastModel || '')}</td>
+      <td>
+        <div class="muted">${a.lastSeenAt ? esc(a.lastSeenAt.slice(0,19).replace('T',' ')) : '—'} · ${esc(a.lastModel || '')}</div>
+        <div class="row" style="gap:4px;margin-top:4px">${devHtml}</div>
+      </td>
       <td>
         <div class="row" style="gap:6px">
           <button class="btn sm" onclick="openEditModal('${esc(a.id)}')">Настроить</button>
@@ -434,10 +444,16 @@ function renderAll() {
   if (autoCalEl) autoCalEl.checked = sub.autoCalibrateOnExhausted ?? true;
   const calRow = document.getElementById('calStatusRow');
   if (calRow) {
-    const g5 = fp.gemini?.session5h, c5 = fp.claudeGpt?.session5h;
-    calRow.innerHTML = `<span class="badge">Gemini 5ч: точность ${g5?.confidence ?? 0}% (${g5?.sampleCount ?? 0} зам.)</span>` +
-      `<span class="badge">Claude 5ч: точность ${c5?.confidence ?? 0}% (${c5?.sampleCount ?? 0} зам.)</span>` +
-      ((g5?.baselineOffsetUnits > 0 || c5?.baselineOffsetUnits > 0) ? `<span class="badge warn">Смещение: G +${g5?.baselineOffsetUnits ?? 0}u · C +${c5?.baselineOffsetUnits ?? 0}u</span>` : '');
+    const g5 = fp.gemini?.session5h, g7 = fp.gemini?.weekly7d;
+    const c5 = fp.claudeGpt?.session5h, c7 = fp.claudeGpt?.weekly7d;
+    const lsInfo = sub.lastLsSyncAt
+      ? `<span class="badge ok">LS-автосинхр.: ${esc(sub.lastLsSyncAt.slice(0,19).replace('T',' '))}${sub.primaryGoogleEmail ? ' · ' + esc(sub.primaryGoogleEmail) : ''}</span>`
+      : `<span class="badge warn">Ожидает синхронизации LS</span>`;
+    calRow.innerHTML = lsInfo +
+      `<span class="badge">Gemini 5ч: ${g5?.familyRemainingPct ?? '—'}% ост. · точн. ${g5?.confidence ?? 0}% (${g5?.sampleCount ?? 0})</span>` +
+      `<span class="badge">Gemini 7д: ${g7?.familyRemainingPct ?? '—'}% ост. · точн. ${g7?.confidence ?? 0}% (${g7?.sampleCount ?? 0})</span>` +
+      `<span class="badge">Claude 5ч: ${c5?.familyRemainingPct ?? '—'}% ост. · точн. ${c5?.confidence ?? 0}% (${c5?.sampleCount ?? 0})</span>` +
+      `<span class="badge">Claude 7д: ${c7?.familyRemainingPct ?? '—'}% ост. · точн. ${c7?.confidence ?? 0}% (${c7?.sampleCount ?? 0})</span>`;
   }
 
   document.getElementById('auditBody').innerHTML = (ov.auditLog || []).map(ev =>
@@ -540,7 +556,44 @@ function openEditModal(id) {
         <button class="btn primary" onclick="submitEditAccount('${esc(a.id)}')">Сохранить</button>
       </div>
     </div>
+    ${(a.devices && a.devices.length) ? `
+      <div style="margin-top:12px;border-top:1px solid var(--border);padding-top:10px">
+        <label style="margin-bottom:6px">Устройства (${a.devices.length})</label>
+        <table>
+          <thead><tr><th>ПК</th><th>Gemini 5ч/7д</th><th>Claude 5ч/7д</th><th></th></tr></thead>
+          <tbody>
+            ${a.devices.map(d => `<tr>
+              <td><strong>${esc(d.deviceName || d.hostname)}</strong> ${!d.enabled ? '<span class="badge danger">Пауза</span>' : ''}</td>
+              <td>${d.gemini5h?.planPct ?? 0}% / ${d.gemini7d?.planPct ?? 0}%</td>
+              <td>${d.claude5h?.planPct ?? 0}% / ${d.claude7d?.planPct ?? 0}%</td>
+              <td class="row" style="gap:4px">
+                <button class="btn sm" onclick="toggleDevice('${esc(a.id)}','${esc(d.deviceId)}',${!d.enabled})">${d.enabled ? 'Пауза' : 'Вкл'}</button>
+                <button class="btn sm danger" onclick="deleteDevice('${esc(a.id)}','${esc(d.deviceId)}')">Удал.</button>
+              </td>
+            </tr>`).join('')}
+          </tbody>
+        </table>
+      </div>
+    ` : ''}
   `);
+}
+
+async function toggleDevice(accId, devId, enabled) {
+  const data = await api(`/api/v1/admin/accounts/${encodeURIComponent(accId)}/devices/${encodeURIComponent(devId)}`, {
+    method: 'PATCH', body: JSON.stringify({ enabled })
+  });
+  state.overview = data.overview;
+  openEditModal(accId);
+  renderAll();
+}
+async function deleteDevice(accId, devId) {
+  if (!confirm('Удалить запись устройства?')) return;
+  const data = await api(`/api/v1/admin/accounts/${encodeURIComponent(accId)}/devices/${encodeURIComponent(devId)}`, {
+    method: 'DELETE'
+  });
+  state.overview = data.overview;
+  openEditModal(accId);
+  renderAll();
 }
 
 async function submitEditAccount(id) {

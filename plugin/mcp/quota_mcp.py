@@ -7,6 +7,7 @@ import json
 import os
 import socket
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -18,167 +19,52 @@ UI_HTML_PATH = PLUGIN_ROOT / "ui" / "dist" / "app.html"
 if str(PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT))
 
-from shared.quota_core import format_duration_ru, scan_transcripts_incremental, utc_iso  # noqa: E402
+from shared.client_sync import (  # noqa: E402
+    _snapshot_has_expired_window,
+    http_req_failover,
+    load_client_config,
+    load_json,
+    probe_antigravity_ls,
+    resolve_data_dir,
+    save_client_config,
+    sync_with_server,
+)
+from shared.quota_core import format_duration_ru  # noqa: E402
 
 APP_URI = "ui://family-quota-guard/app.html"
 MIME_MCP_APP = "text/html;profile=mcp-app"
 
-
-def _resolve_data_dir(argv: list[str]) -> Path:
-    for arg in argv[1:]:
-        if arg.startswith("--data-dir="):
-            val = arg.split("=", 1)[1].strip()
-            if val and "${" not in val:
-                return Path(val)
-    env_data = os.environ.get("PLUGIN_DATA", "").strip()
-    if env_data:
-        return Path(env_data)
-    return PLUGIN_ROOT / "data"
-
-
-DATA_DIR = _resolve_data_dir(sys.argv)
-
-
-def _load_json(path: Path, default: Any) -> Any:
-    if not path.is_file():
-        return default
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return default
-
-
-def _save_json(path: Path, data: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+DATA_DIR = resolve_data_dir(sys.argv)
 
 
 def _load_config() -> dict[str, Any]:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    cfg_path = DATA_DIR / "client-config.json"
-    if not cfg_path.is_file():
-        fallback = PLUGIN_ROOT / "data" / "client-config.json"
-        if fallback.is_file():
-            cfg = _load_json(fallback, {})
-            if isinstance(cfg, dict):
-                return cfg
-    cfg = _load_json(cfg_path, {})
-    return cfg if isinstance(cfg, dict) else {}
+    return load_client_config(DATA_DIR)
 
 
 def _save_config(cfg: dict[str, Any]) -> None:
-    _save_json(DATA_DIR / "client-config.json", cfg)
+    save_client_config(DATA_DIR, cfg)
 
 
-def _http_req(
-    method: str,
-    url: str,
-    payload: dict[str, Any] | None = None,
-    headers: dict[str, str] | None = None,
-    timeout: float = 6.0,
-) -> tuple[int, dict[str, Any]]:
-    body = None
-    req_headers = {"Content-Type": "application/json", "User-Agent": "FamilyQuotaGuard/1.0"}
-    if headers:
-        req_headers.update(headers)
-    if payload is not None:
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(url, data=body, headers=req_headers, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
-            data = json.loads(raw) if raw else {}
-            return resp.status, (data if isinstance(data, dict) else {})
-    except urllib.error.HTTPError as exc:
-        try:
-            raw = exc.read().decode("utf-8", errors="replace")
-            data = json.loads(raw) if raw else {"error": str(exc)}
-        except Exception:
-            data = {"error": str(exc)}
-        return exc.code, data
-    except Exception as exc:
-        return 0, {"error": str(exc)}
-
-
-def _sync_and_fetch_member() -> dict[str, Any]:
-    cfg = _load_config()
-    server_url = str(cfg.get("serverUrl") or "").rstrip("/")
-    account_token = str(cfg.get("accountToken") or "").strip()
-    offline_behavior = str(cfg.get("offlineBehavior") or "use_cache")
-
-    scan_path = DATA_DIR / "scan-state.json"
-    pending_path = DATA_DIR / "pending-events.json"
-    cache_path = DATA_DIR / "state-cache.json"
-
-    scan_state = _load_json(scan_path, {})
-    new_events, next_scan_state = scan_transcripts_incremental(scan_state)
-    _save_json(scan_path, next_scan_state)
-
-    pending = _load_json(pending_path, [])
-    if not isinstance(pending, list):
-        pending = []
-    if new_events:
-        pending.extend(new_events)
-        if len(pending) > 2000:
-            pending = pending[-2000:]
-
-    online = False
-    server_error = ""
-    account_data: dict[str, Any] | None = None
-
-    if server_url and account_token:
-        code, resp = _http_req(
-            "POST",
-            f"{server_url}/api/v1/client/check",
-            {
-                "events": pending[:400],
-                "modelName": "",
-                "hostname": socket.gethostname(),
-            },
-            headers={"X-Account-Token": account_token},
-            timeout=6.0,
-        )
-        if code == 200 and resp.get("ok"):
-            online = True
-            account_data = resp.get("account")
-            remaining = pending[400:] if len(pending) > 400 else []
-            _save_json(pending_path, remaining)
-            _save_json(
-                cache_path,
-                {
-                    "cachedAt": utc_iso(),
-                    "account": account_data,
-                    "defaults": resp.get("defaults"),
-                },
-            )
-        else:
-            if pending:
-                _save_json(pending_path, pending)
-            server_error = str(resp.get("error") or f"HTTP {code}" if code else "Сервер недоступен")
-    else:
-        if pending:
-            _save_json(pending_path, pending)
-        server_error = "Не настроен serverUrl или accountToken"
-
-    if account_data is None:
-        cached = _load_json(cache_path, {})
-        if isinstance(cached, dict) and isinstance(cached.get("account"), dict):
-            account_data = cached["account"]
-
+def _sync_and_fetch_member(force_ls: bool = False, include_weekly: str = "background") -> dict[str, Any]:
+    res = sync_with_server(
+        DATA_DIR,
+        model_name="",
+        is_subagent_heavy=False,
+        force_ls=force_ls,
+        include_weekly=include_weekly,
+        timeout=6.0,
+    )
     return {
-        "generatedAt": utc_iso(),
-        "online": online,
-        "configured": bool(server_url and account_token),
-        "serverError": server_error,
-        "connection": {
-            "serverUrl": server_url,
-            "hasAccountToken": bool(account_token),
-            "accountTokenPreview": (account_token[:12] + "...") if len(account_token) > 12 else ("***" if account_token else ""),
-            "hasStoredAdminToken": bool(str(cfg.get("adminToken") or "").strip()),
-            "offlineBehavior": offline_behavior,
-            "pendingEvents": len(_load_json(pending_path, []) or []),
-        },
-        "account": account_data,
+        "generatedAt": res.get("generatedAt"),
+        "online": res.get("online"),
+        "authError": res.get("authError"),
+        "configured": res.get("configured"),
+        "serverError": res.get("serverError"),
+        "connection": res.get("connection"),
+        "account": res.get("account"),
+        "lsSnapshot": res.get("lsSnapshot"),
+        "lastTaskEstimate": res.get("lastTaskEstimate"),
+        "device": res.get("device"),
     }
 
 
@@ -187,6 +73,28 @@ def _resolve_admin_cred(args: dict[str, Any]) -> tuple[str, str]:
     server_url = str(cfg.get("serverUrl") or "http://127.0.0.1:8787").rstrip("/")
     cred = str(args.get("adminToken") or cfg.get("adminToken") or "").strip()
     return server_url, cred
+
+
+def _admin_req(
+    method: str,
+    path: str,
+    args: dict[str, Any],
+    payload: dict[str, Any] | None = None,
+    timeout: float = 5.0,
+) -> tuple[int, dict[str, Any]]:
+    cfg = _load_config()
+    if not str(cfg.get("serverUrl") or "").strip():
+        cfg["serverUrl"] = "http://127.0.0.1:8787"
+    code, resp, _ = http_req_failover(
+        cfg,
+        method,
+        path,
+        payload,
+        auth_mode="admin",
+        admin_override=str(args.get("adminToken") or "").strip(),
+        timeout=timeout,
+    )
+    return code, resp
 
 
 def _read_ui_html() -> str:
@@ -224,14 +132,15 @@ TOOLS_SPEC = [
     {
         "name": "calibrate_quota",
         "title": "Calibrate Subscription Quota",
-        "description": "Откалибровать реальные лимиты подписки (Gemini / Claude) по остатку % и таймерам сброса (например, со скриншота View Usage или вывода /usage). Требует сохранённый adminToken на этом ПК.",
+        "description": "Откалибровать реальные лимиты подписки (Gemini / Claude). По умолчанию (без аргументов или autoFromLs=true) автоматически считывает точные остатки и resetTime напрямую из Antigravity Language Server. Также поддерживает текст /usage или ручные проценты.",
         "inputSchema": {
             "type": "object",
             "properties": {
+                "autoFromLs": {"type": "boolean", "description": "Автоматически откалибровать через Antigravity LS (по умолчанию true, если не задан usageText/ручные %)."},
                 "usageText": {"type": "string", "description": "Текст /usage или сводка вроде 'Gemini: 72% 3ч 40м, Claude: 95% 4ч 50м'."},
                 "bucket": {"type": "string", "enum": ["gemini", "claudeGpt"]},
-                "remaining5hPct": {"type": "number", "minimum": 0, "maximum": 99.9},
-                "remaining7dPct": {"type": "number", "minimum": 0, "maximum": 99.9},
+                "remaining5hPct": {"type": "number", "minimum": 0, "maximum": 100},
+                "remaining7dPct": {"type": "number", "minimum": 0, "maximum": 100},
                 "reset5hText": {"type": "string", "description": "Время до сброса 5ч, напр. '3ч 40м'."},
                 "reset7dText": {"type": "string", "description": "Время до сброса 7д, напр. '4д 2ч'."},
                 "resetCalibration": {"type": "boolean"},
@@ -336,6 +245,27 @@ TOOLS_SPEC = [
         "inputSchema": {"type": "object", "additionalProperties": True},
         "_meta": {"ui": {"visibility": ["app"]}},
     },
+    {
+        "name": "admin_auto_calibrate_ls",
+        "title": "Admin Auto Calibrate LS",
+        "description": "App-only: probe local Antigravity Language Server and calibrate subscription limits.",
+        "inputSchema": {"type": "object", "additionalProperties": True},
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "admin_update_device",
+        "title": "Admin Update Device",
+        "description": "App-only: enable/disable or rename a device on an account.",
+        "inputSchema": {"type": "object", "additionalProperties": True},
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "admin_delete_device",
+        "title": "Admin Delete Device",
+        "description": "App-only: remove a device record from an account.",
+        "inputSchema": {"type": "object", "additionalProperties": True},
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
 ]
 
 
@@ -371,7 +301,7 @@ def handle_message(msg: dict[str, Any]) -> None:
             {
                 "protocolVersion": client_ver,
                 "capabilities": {"tools": {}, "resources": {}},
-                "serverInfo": {"name": "family-quota-guard", "version": "1.0.0"},
+                "serverInfo": {"name": "family-quota-guard", "version": "3.0.0"},
             },
         )
         return
@@ -426,16 +356,25 @@ def handle_message(msg: dict[str, Any]) -> None:
         args = params.get("arguments") or {}
 
         if name == "open_quota_guard":
-            snap = _sync_and_fetch_member()
+            ls_cached = load_json(DATA_DIR / "ls-snapshot.json", {})
+            weekly_ts = float(ls_cached.get("weeklyCapturedTs") or 0.0) if isinstance(ls_cached, dict) else 0.0
+            expired = _snapshot_has_expired_window(ls_cached, time.time())
+            inc_wk = "sync" if (expired or not weekly_ts or (time.time() - weekly_ts) > 60.0) else "background"
+            snap = _sync_and_fetch_member(include_weekly=inc_wk)
             acc = snap.get("account")
             if acc:
                 g5 = acc["gemini"]["session5h"]
+                g7 = acc["gemini"]["weekly7d"]
                 c5 = acc["claudeGpt"]["session5h"]
-                g_reset = format_duration_ru(g5.get("resetInSec", 0))
+                c7 = acc["claudeGpt"]["weekly7d"]
+                g5_rst = format_duration_ru(g5.get("resetInSec", 0)) if g5.get("resetInSec", 0) > 0 else "—"
+                g7_rst = format_duration_ru(g7.get("resetInSec", 0)) if g7.get("resetInSec", 0) > 0 else "—"
                 summary = (
                     f"Family Quota Guard ({acc['displayName']}): "
-                    f"Gemini 5ч {g5['personalPct']}% от квоты {g5['sharePct']}% (сброс {g_reset}), "
-                    f"Claude/GPT 5ч {c5['personalPct']}% от квоты {c5['sharePct']}%. "
+                    f"Gemini 5ч {g5['personalPct']}% (пул {g5['familyRemainingPct']}% ост., сброс {g5_rst}), "
+                    f"7д {g7['personalPct']}% (пул {g7['familyRemainingPct']}% ост., сброс {g7_rst}); "
+                    f"Claude/GPT 5ч {c5['personalPct']}% (пул {c5['familyRemainingPct']}% ост.), "
+                    f"7д {c7['personalPct']}% (пул {c7['familyRemainingPct']}% ост.). "
                     f"Режим: {acc['enforcementMode']}."
                 )
             else:
@@ -455,7 +394,25 @@ def handle_message(msg: dict[str, Any]) -> None:
                 )
                 return
             payload = {k: v for k, v in args.items()}
-            code, resp = _http_req("POST", f"{server_url}/api/v1/admin/calibrate", payload, headers={"X-Admin-Token": cred})
+            has_manual = any(
+                k in payload and payload[k] not in (None, "")
+                for k in ("usageText", "remaining5hPct", "remaining7dPct", "reset5hText", "reset7dText", "resetCalibration")
+            )
+            use_ls = bool(payload.pop("autoFromLs", not has_manual))
+            if use_ls and not has_manual:
+                ls_snap = probe_antigravity_ls(DATA_DIR, force=True, include_weekly="sync", allow_cli_without_ls=True)
+                if not ls_snap:
+                    _reply(
+                        req_id,
+                        _tool_ok(
+                            "Не удалось получить данные от локального Antigravity Language Server (нет ANTIGRAVITY_LS_ADDRESS / сессия недоступна). Можно выполнить ручную калибровку по /usage.",
+                            {"ok": False, "error": "LS unavailable"},
+                        ),
+                    )
+                    return
+                payload = {"lsSnapshot": ls_snap}
+
+            code, resp = _admin_req("POST", "/api/v1/admin/calibrate", args, payload)
             if code != 200 or not resp.get("ok"):
                 _reply(req_id, _tool_ok(f"Ошибка калибровки: {resp.get('error', f'HTTP {code}')}", {"ok": False, **resp}))
                 return
@@ -465,19 +422,21 @@ def handle_message(msg: dict[str, Any]) -> None:
             c = sub.get("claudeGpt") or {}
             results = sub.get("lastCalibrationResult") or []
             res_str = ", ".join(
-                f"{r.get('window')}: метод={r.get('method')}, лимит={r.get('newLimit')}u, смещение={r.get('baselineOffset')}u, точность={r.get('confidence')}%"
+                f"{r.get('bucket', '')}:{r.get('window')}: метод={r.get('method')}, лимит={r.get('newLimit')}u, смещение={r.get('baselineOffset')}u, точность={r.get('confidence')}%"
                 for r in results
             )
             summary = (
-                f"Калибровка выполнена ({res_str or 'сброс'}). "
-                f"Gemini: 5ч={g.get('limit5h')}u (точность {g.get('confidence5h', 0)}%), 7д={g.get('limit7d')}u; "
-                f"Claude/GPT: 5ч={c.get('limit5h')}u (точность {c.get('confidence5h', 0)}%), 7д={c.get('limit7d')}u."
+                f"Калибровка выполнена ({res_str or 'обновлено'}). "
+                f"Gemini: 5ч={g.get('limit5h')}u (точность {g.get('confidence5h', 0)}%, ост. {g.get('live5hRemainingPct', '—')}%), "
+                f"7д={g.get('limit7d')}u (точность {g.get('confidence7d', 0)}%, ост. {g.get('live7dRemainingPct', '—')}%); "
+                f"Claude/GPT: 5ч={c.get('limit5h')}u (точность {c.get('confidence5h', 0)}%, ост. {c.get('live5hRemainingPct', '—')}%), "
+                f"7д={c.get('limit7d')}u (точность {c.get('confidence7d', 0)}%, ост. {c.get('live7dRemainingPct', '—')}%)."
             )
             _reply(req_id, _tool_ok(summary, {"ok": True, "subscription": sub}))
             return
 
         if name == "get_member_snapshot":
-            _reply(req_id, _tool_ok("ok", _sync_and_fetch_member()))
+            _reply(req_id, _tool_ok("ok", _sync_and_fetch_member(include_weekly="background")))
             return
 
         if name == "save_client_config":
@@ -499,13 +458,7 @@ def handle_message(msg: dict[str, Any]) -> None:
                 _save_config(cfg)
                 _reply(req_id, _tool_ok("logged out", {"ok": True, "authenticated": False}))
                 return
-            server_url, cred = _resolve_admin_cred(args)
-            code, resp = _http_req(
-                "POST",
-                f"{server_url}/api/v1/admin/verify",
-                {},
-                headers={"X-Admin-Token": cred},
-            )
+            code, resp = _admin_req("POST", "/api/v1/admin/verify", args, {})
             if code == 200 and resp.get("ok"):
                 if args.get("remember") and args.get("adminToken"):
                     cfg = _load_config()
@@ -517,59 +470,84 @@ def handle_message(msg: dict[str, Any]) -> None:
             return
 
         if name == "admin_get_overview":
-            server_url, cred = _resolve_admin_cred(args)
-            code, resp = _http_req("GET", f"{server_url}/api/v1/admin/overview", headers={"X-Admin-Token": cred})
+            code, resp = _admin_req("GET", "/api/v1/admin/overview", args)
             _reply(req_id, _tool_ok("ok" if code == 200 else "err", {"ok": code == 200, **resp}))
             return
 
         if name == "admin_create_account":
-            server_url, cred = _resolve_admin_cred(args)
             payload = {k: v for k, v in args.items() if k != "adminToken"}
-            code, resp = _http_req("POST", f"{server_url}/api/v1/admin/accounts", payload, headers={"X-Admin-Token": cred})
+            code, resp = _admin_req("POST", "/api/v1/admin/accounts", args, payload)
             _reply(req_id, _tool_ok("ok" if code in (200, 201) else "err", {"ok": code in (200, 201), **resp}))
             return
 
         if name == "admin_update_account":
-            server_url, cred = _resolve_admin_cred(args)
             acc_id = str(args.get("accountId") or "")
             payload = {k: v for k, v in args.items() if k not in ("adminToken", "accountId")}
-            code, resp = _http_req("PATCH", f"{server_url}/api/v1/admin/accounts/{acc_id}", payload, headers={"X-Admin-Token": cred})
+            code, resp = _admin_req("PATCH", f"/api/v1/admin/accounts/{acc_id}", args, payload)
             _reply(req_id, _tool_ok("ok" if code == 200 else "err", {"ok": code == 200, **resp}))
             return
 
         if name == "admin_delete_account":
-            server_url, cred = _resolve_admin_cred(args)
             acc_id = str(args.get("accountId") or "")
-            code, resp = _http_req("DELETE", f"{server_url}/api/v1/admin/accounts/{acc_id}", headers={"X-Admin-Token": cred})
+            code, resp = _admin_req("DELETE", f"/api/v1/admin/accounts/{acc_id}", args)
             _reply(req_id, _tool_ok("ok" if code == 200 else "err", {"ok": code == 200, **resp}))
             return
 
         if name == "admin_rotate_token":
-            server_url, cred = _resolve_admin_cred(args)
             acc_id = str(args.get("accountId") or "")
-            code, resp = _http_req("POST", f"{server_url}/api/v1/admin/accounts/{acc_id}/rotate-token", {}, headers={"X-Admin-Token": cred})
+            code, resp = _admin_req("POST", f"/api/v1/admin/accounts/{acc_id}/rotate-token", args, {})
             _reply(req_id, _tool_ok("ok" if code == 200 else "err", {"ok": code == 200, **resp}))
             return
 
         if name == "admin_reset_usage":
-            server_url, cred = _resolve_admin_cred(args)
             acc_id = str(args.get("accountId") or "")
             payload = {"bucket": args.get("bucket", "both")}
-            code, resp = _http_req("POST", f"{server_url}/api/v1/admin/accounts/{acc_id}/reset-usage", payload, headers={"X-Admin-Token": cred})
+            code, resp = _admin_req("POST", f"/api/v1/admin/accounts/{acc_id}/reset-usage", args, payload)
             _reply(req_id, _tool_ok("ok" if code == 200 else "err", {"ok": code == 200, **resp}))
             return
 
         if name == "admin_update_subscription":
-            server_url, cred = _resolve_admin_cred(args)
             payload = {k: v for k, v in args.items() if k != "adminToken"}
-            code, resp = _http_req("PATCH", f"{server_url}/api/v1/admin/subscription", payload, headers={"X-Admin-Token": cred})
+            code, resp = _admin_req("PATCH", "/api/v1/admin/subscription", args, payload)
             _reply(req_id, _tool_ok("ok" if code == 200 else "err", {"ok": code == 200, **resp}))
             return
 
         if name == "admin_calibrate":
-            server_url, cred = _resolve_admin_cred(args)
             payload = {k: v for k, v in args.items() if k != "adminToken"}
-            code, resp = _http_req("POST", f"{server_url}/api/v1/admin/calibrate", payload, headers={"X-Admin-Token": cred})
+            code, resp = _admin_req("POST", "/api/v1/admin/calibrate", args, payload)
+            _reply(req_id, _tool_ok("ok" if code == 200 else "err", {"ok": code == 200, **resp}))
+            return
+
+        if name == "admin_auto_calibrate_ls":
+            ls_snap = probe_antigravity_ls(DATA_DIR, force=True, include_weekly="sync", allow_cli_without_ls=True)
+            if not ls_snap:
+                _reply(
+                    req_id,
+                    _tool_ok(
+                        "ls_unavailable",
+                        {
+                            "ok": False,
+                            "error": "Antigravity LS недоступен из процесса MCP. Запустите команду синхронизации в чате или выполните один запрос в IDE.",
+                        },
+                    ),
+                )
+                return
+            code, resp = _admin_req("POST", "/api/v1/admin/calibrate", args, {"lsSnapshot": ls_snap})
+            _reply(req_id, _tool_ok("ok" if code == 200 else "err", {"ok": code == 200, "lsSnapshot": ls_snap, **resp}))
+            return
+
+        if name == "admin_update_device":
+            acc_id = str(args.get("accountId") or "")
+            dev_id = str(args.get("deviceId") or "")
+            payload = {k: v for k, v in args.items() if k not in ("adminToken", "accountId", "deviceId")}
+            code, resp = _admin_req("PATCH", f"/api/v1/admin/accounts/{acc_id}/devices/{dev_id}", args, payload)
+            _reply(req_id, _tool_ok("ok" if code == 200 else "err", {"ok": code == 200, **resp}))
+            return
+
+        if name == "admin_delete_device":
+            acc_id = str(args.get("accountId") or "")
+            dev_id = str(args.get("deviceId") or "")
+            code, resp = _admin_req("DELETE", f"/api/v1/admin/accounts/{acc_id}/devices/{dev_id}", args)
             _reply(req_id, _tool_ok("ok" if code == 200 else "err", {"ok": code == 200, **resp}))
             return
 

@@ -10,6 +10,12 @@ export const MODEL_WEIGHTS = [
   ["opus", [2.67, 0.133, 13.33], "Claude Opus"],
   ["sonnet", [1.33, 0.067, 6.67], "Claude Sonnet"],
   ["haiku", [0.4, 0.04, 2.0], "Claude Haiku"],
+  ["gpt-5", [2.0, 0.1, 10.0], "GPT-5"],
+  ["gpt-4.1", [1.33, 0.067, 6.67], "GPT-4.1"],
+  ["gpt-4o", [1.33, 0.067, 6.67], "GPT-4o"],
+  ["o3", [2.0, 0.1, 10.0], "OpenAI o3"],
+  ["o4", [1.33, 0.067, 6.67], "OpenAI o4"],
+  ["o1", [2.67, 0.133, 13.33], "OpenAI o1"],
   ["flash-lite", [0.2, 0.02, 1.67], "Gemini Flash-Lite"],
   ["flash_lite", [0.2, 0.02, 1.67], "Gemini Flash-Lite"],
   ["flash", [0.5, 0.05, 2.5], "Gemini Flash"],
@@ -48,10 +54,10 @@ export const HEAVY_MODEL_KEYWORDS = [
 ];
 
 export const SUBSCRIPTION_PRESETS = {
-  ultra_5x: { label: "Google AI Ultra (5x)", limit5h: 47.6, limit7d: 247.1 },
-  ultra_20x: { label: "Google AI Ultra (20x)", limit5h: 190.4, limit7d: 988.4 },
-  pro: { label: "Google AI Pro", limit5h: 9.52, limit7d: 49.42 },
-  custom: { label: "Custom", limit5h: 47.6, limit7d: 247.1 },
+  ultra_5x: { label: "Google AI Ultra (5x)", limit5h: 96.0, limit7d: 320.0 },
+  ultra_20x: { label: "Google AI Ultra (20x)", limit5h: 384.0, limit7d: 1280.0 },
+  pro: { label: "Google AI Pro", limit5h: 19.2, limit7d: 64.0 },
+  custom: { label: "Custom", limit5h: 96.0, limit7d: 320.0 },
 };
 
 export const ENFORCEMENT_MODES = ["hard_block", "heavy_only_block", "warn_only"];
@@ -105,26 +111,38 @@ export function formatDurationRu(seconds) {
   return parts.join(" ");
 }
 
-export function computeCycleBounds(eventsTs, anchorIso, durationSec, nowSec = null) {
+export function computeCycleBounds(eventsTs, anchorIso, durationSec, nowSec = null, endIso = null) {
   const curNow = nowSec === null ? Date.now() / 1000.0 : nowSec;
   const sortedTs = eventsTs.filter((t) => t <= curNow).sort((a, b) => a - b);
-  const anchorTs = anchorIso ? parseIsoTs(anchorIso) : 0.0;
 
-  if (anchorTs > 0) {
-    let cycleStart = anchorTs;
-    while (curNow >= cycleStart + durationSec) {
-      const boundary = cycleStart + durationSec;
-      const nextTs = sortedTs.find((t) => t >= boundary);
-      if (nextTs === undefined) return [null, 0, false];
-      cycleStart = nextTs;
-    }
-    const activeTs = sortedTs.filter((t) => t >= cycleStart && t <= curNow);
-    const active = activeTs.length > 0 || curNow < anchorTs + durationSec;
-    const resetInSec = active ? Math.max(0, Math.floor(cycleStart + durationSec - curNow)) : 0;
-    return [cycleStart, resetInSec, active];
+  const endTs = endIso ? parseIsoTs(endIso) : 0.0;
+  if (endTs > curNow) {
+    const cycleStart = endTs - durationSec;
+    const resetInSec = Math.max(0, Math.floor(endTs - curNow));
+    return [cycleStart, resetInSec, true];
   }
 
-  const cutoff = curNow - durationSec;
+  if (endTs > 0 && endTs <= curNow) {
+    const cutoff = Math.max(endTs, curNow - durationSec);
+    const activeTs = sortedTs.filter((t) => t >= cutoff && t <= curNow);
+    if (activeTs.length > 0) {
+      const cycleStart = activeTs[0];
+      const resetInSec = Math.max(0, Math.floor(cycleStart + durationSec - curNow));
+      return [cycleStart, resetInSec, true];
+    }
+    return [null, 0, false];
+  }
+
+  const anchorTs = anchorIso ? parseIsoTs(anchorIso) : 0.0;
+  if (anchorTs > 0 && curNow < anchorTs + durationSec) {
+    const resetInSec = Math.max(0, Math.floor(anchorTs + durationSec - curNow));
+    return [anchorTs, resetInSec, true];
+  }
+
+  let cutoff = curNow - durationSec;
+  if (anchorTs > 0 && anchorTs + durationSec > cutoff) {
+    cutoff = Math.max(cutoff, anchorTs + durationSec);
+  }
   const activeTs = sortedTs.filter((t) => t >= cutoff && t <= curNow);
   if (activeTs.length > 0) {
     const cycleStart = activeTs[0];
@@ -217,7 +235,8 @@ export function applySmartCalibration(
   remainingPct,
   nowTs = null,
   source = "manual",
-  forceAbsolute = false
+  forceAbsolute = false,
+  resetIso = null
 ) {
   const curNow = nowTs === null ? Date.now() / 1000.0 : Number(nowTs);
   const wSuf = windowKey === "5h" ? "5h" : "7d";
@@ -229,15 +248,15 @@ export function applySmartCalibration(
   const offsetKey = `baselineOffset${wSuf}`;
   const offsetCycleKey = `baselineCycle${wSuf}Start`;
 
-  const r1 = (v) => Math.round(v * 10) / 10;
+  const r2 = (v) => Math.round(v * 100) / 100;
   const r3 = (v) => Math.round(v * 1000) / 1000;
   const r4 = (v) => Math.round(v * 10000) / 10000;
 
-  const rem = Math.max(0.0, Math.min(99.9, Number(remainingPct)));
-  const realUsedPct = 100.0 - rem;
-  bSub[remKey] = r1(rem);
+  const rem = Math.max(0.0, Math.min(100.0, Number(remainingPct)));
+  const realUsedPct = Math.max(0.0, 100.0 - rem);
+  bSub[remKey] = r2(rem);
 
-  const curLimit = Number(bSub[limitKey] || (wSuf === "5h" ? 47.6 : 247.1));
+  const curLimit = Number(bSub[limitKey] || (wSuf === "5h" ? 96.0 : 320.0));
   let samples = Array.isArray(bSub[samplesKey]) ? [...bSub[samplesKey]] : [];
   const prevObs = bSub[obsKey] && typeof bSub[obsKey] === "object" ? bSub[obsKey] : null;
 
@@ -245,62 +264,74 @@ export function applySmartCalibration(
   let impliedLimit = null;
   let updatedCapacity = false;
 
-  if (
-    prevObs !== null &&
-    cycleStartIso &&
-    prevObs.cycleStart === cycleStartIso &&
-    curNow > Number(prevObs.ts || 0)
-  ) {
+  let sameCycle = false;
+  if (prevObs !== null && curNow > Number(prevObs.ts || 0)) {
+    if (resetIso && prevObs.resetIso) {
+      sameCycle = prevObs.resetIso === resetIso;
+    } else if (cycleStartIso && prevObs.cycleStart) {
+      sameCycle = prevObs.cycleStart === cycleStartIso;
+    }
+  }
+
+  if (sameCycle && prevObs !== null) {
     const deltaUnits = Number(familyUsedUnits) - Number(prevObs.familyUsedUnits || 0);
     const deltaPct = Number(prevObs.remainingPct || 0) - rem;
-    if (deltaUnits > 0.05 && deltaPct >= 3.0) {
-      const implied = deltaUnits / (deltaPct / 100.0);
-      if (implied >= 1.0 && implied <= curLimit * 5.0) {
-        const weight = Math.pow(deltaPct / 100.0, 2) * 1.5;
-        samples.push({
-          ts: curNow,
-          impliedLimit: r3(implied),
-          weight: r4(weight),
-          source: "delta",
-          deltaPct: r1(deltaPct),
-        });
-        method = "delta";
-        impliedLimit = r3(implied);
+    if (source === "ls_auto") {
+      if (deltaUnits >= 0.25 && deltaPct >= 0.5) {
+        const [ppuMin, ppuMax] = wSuf === "5h" ? [0.15, 6.0] : [0.04, 2.0];
+        const rawPpu = Math.max(ppuMin, Math.min(ppuMax, deltaPct / deltaUnits));
+        const ppuKey = `pctPerUnit${wSuf}`;
+        const prevPpu = Number(bSub[ppuKey] || 0);
+        bSub[ppuKey] = r4(prevPpu > 0 ? 0.7 * prevPpu + 0.3 * rawPpu : rawPpu);
+        method = "ls_rate";
+      }
+    } else {
+      const minDeltaUnits = 0.15;
+      const minDeltaPct = 2.5;
+      const minImpl = wSuf === "5h" ? 10.0 : 30.0;
+      const maxImpl = wSuf === "5h" ? 2000.0 : 8000.0;
+      if (deltaUnits >= minDeltaUnits && deltaPct >= minDeltaPct) {
+        const implied = deltaUnits / (deltaPct / 100.0);
+        if (implied >= minImpl && implied <= maxImpl) {
+          const weight = Math.min(3.0, Math.pow(deltaPct / 10.0, 1.5));
+          samples.push({
+            ts: curNow,
+            impliedLimit: r3(implied),
+            weight: r4(weight),
+            source: "delta",
+            deltaPct: r2(deltaPct),
+          });
+          method = "delta";
+          impliedLimit = r3(implied);
+        }
       }
     }
   }
 
-  if (method === "baseline_only") {
-    const hasNonzeroBaseline =
-      bSub[offsetCycleKey] === cycleStartIso && Number(bSub[offsetKey] || 0) > 0;
-    if (source === "auto_exhausted" && familyUsedUnits > 0) {
-      const implied = realUsedPct > 0 ? Number(familyUsedUnits) / (realUsedPct / 100.0) : 0;
-      if (implied >= 0.2 * curLimit && implied <= 3.0 * curLimit) {
+  if (method === "baseline_only" && source !== "ls_auto") {
+    const activeOffset = bSub[offsetCycleKey] === cycleStartIso ? Number(bSub[offsetKey] || 0) : 0.0;
+    if (source === "auto_exhausted" && rem <= 1.0 && familyUsedUnits >= 0.65 * curLimit && activeOffset === 0.0) {
+      const implied = Number(familyUsedUnits) / Math.max(0.01, realUsedPct / 100.0);
+      if (implied >= 0.4 * curLimit && implied <= 3.0 * curLimit) {
         samples.push({
           ts: curNow,
           impliedLimit: r3(implied),
-          weight: 2.0,
+          weight: 1.5,
           source: "auto_exhausted",
-          deltaPct: r1(realUsedPct),
+          deltaPct: r2(realUsedPct),
         });
         method = "auto_exhausted";
         impliedLimit = r3(implied);
       }
-    } else if (
-      familyUsedUnits > 0 &&
-      realUsedPct >= 5.0 &&
-      (forceAbsolute || !hasNonzeroBaseline || samples.length === 0)
-    ) {
+    } else if ((forceAbsolute || samples.length === 0) && familyUsedUnits >= 5.0 && realUsedPct >= 10.0) {
       const implied = Number(familyUsedUnits) / (realUsedPct / 100.0);
-      if (implied >= 1.0) {
-        let weight = Math.pow(realUsedPct / 100.0, 2);
-        if (realUsedPct < 15.0) weight *= 0.5;
+      if (implied >= 10.0) {
         samples.push({
           ts: curNow,
           impliedLimit: r3(implied),
-          weight: r4(weight),
+          weight: 0.25,
           source: "absolute",
-          deltaPct: r1(realUsedPct),
+          deltaPct: r2(realUsedPct),
         });
         method = "absolute";
         impliedLimit = r3(implied);
@@ -325,7 +356,14 @@ export function applySmartCalibration(
       }
     }
     if (totalW > 0) {
-      newLimit = Math.max(1.0, r3(weightedSum / totalW));
+      const allLsDelta = samples.every((s) => s.source === "ls_delta");
+      if (allLsDelta && totalW < 0.35) {
+        const defaultLimit = wSuf === "5h" ? 96.0 : 320.0;
+        const priorW = 0.25;
+        newLimit = Math.max(1.0, r3((defaultLimit * priorW + weightedSum) / (priorW + totalW)));
+      } else {
+        newLimit = Math.max(1.0, r3(weightedSum / totalW));
+      }
       bSub[limitKey] = newLimit;
       updatedCapacity = method !== "baseline_only";
       confidence = Math.min(99, Math.round(100.0 * (1.0 - Math.exp(-totalW * 2.2))));
@@ -336,16 +374,24 @@ export function applySmartCalibration(
   bSub[confKey] = confidence;
 
   const targetUnits = newLimit * (realUsedPct / 100.0);
-  const offset = Math.max(0.0, r3(targetUnits - Number(familyUsedUnits)));
+  const offset = r3(targetUnits - Number(familyUsedUnits));
   bSub[offsetKey] = offset;
   bSub[offsetCycleKey] = cycleStartIso;
 
-  bSub[obsKey] = {
-    ts: curNow,
-    cycleStart: cycleStartIso,
-    familyUsedUnits: r3(Number(familyUsedUnits)),
-    remainingPct: r1(rem),
-  };
+  const shouldUpdateObs =
+    prevObs === null ||
+    !sameCycle ||
+    method !== "baseline_only" ||
+    rem < Number(prevObs.remainingPct || 0) - 0.01;
+  if (shouldUpdateObs) {
+    bSub[obsKey] = {
+      ts: curNow,
+      cycleStart: cycleStartIso,
+      resetIso,
+      familyUsedUnits: r3(Number(familyUsedUnits)),
+      remainingPct: r4(rem),
+    };
+  }
 
   return {
     window: wSuf,
@@ -357,6 +403,200 @@ export function applySmartCalibration(
     confidence,
     sampleCount: samples.length,
   };
+}
+
+function extractLsWindows(bInfo, curNow) {
+  if ((bInfo["5h"] && typeof bInfo["5h"] === "object") || (bInfo["7d"] && typeof bInfo["7d"] === "object")) {
+    const out = [];
+    for (const wk of ["5h", "7d"]) {
+      if (bInfo[wk] && typeof bInfo[wk] === "object") out.push([wk, bInfo[wk]]);
+    }
+    return out;
+  }
+  const resetIso = String(bInfo.resetTime || "").trim();
+  const resetTs = resetIso ? parseIsoTs(resetIso) : 0.0;
+  if (resetTs > curNow) {
+    const wk = resetTs - curNow <= WINDOW_5H_SEC + 300 ? "5h" : "7d";
+    return [[wk, bInfo]];
+  }
+  if (!resetIso || resetIso.startsWith("1970-") || resetTs <= 0.0) {
+    return [["5h", bInfo]];
+  }
+  return [];
+}
+
+export function previewSubWithLsBounds(sub, lsSnapshot, nowTs = null) {
+  const cloned = { ...(sub || {}) };
+  for (const bkey of ["gemini", "claudeGpt"]) {
+    cloned[bkey] = { ...(cloned[bkey] || {}) };
+  }
+  if (!lsSnapshot || typeof lsSnapshot !== "object") return cloned;
+  const bucketsIn = lsSnapshot.buckets;
+  if (!bucketsIn || typeof bucketsIn !== "object") return cloned;
+  const curNow = nowTs === null ? Date.now() / 1000.0 : Number(nowTs);
+  for (const bkey of ["gemini", "claudeGpt"]) {
+    const bInfo = bucketsIn[bkey];
+    if (!bInfo || typeof bInfo !== "object") continue;
+    const bSub = cloned[bkey];
+    for (const [winKey, wInfo] of extractLsWindows(bInfo, curNow)) {
+      const resetIso = String(wInfo.resetTime || "").trim();
+      const resetTs = resetIso ? parseIsoTs(resetIso) : 0.0;
+      if (resetTs > curNow) {
+        if (winKey === "5h") {
+          bSub.session5hEnd = resetIso;
+          bSub.session5hStart = utcIso(resetTs - WINDOW_5H_SEC);
+        } else {
+          bSub.weekly7dEnd = resetIso;
+          bSub.weekly7dStart = utcIso(resetTs - WINDOW_7D_SEC);
+        }
+      }
+    }
+  }
+  return cloned;
+}
+
+export function applyLsSnapshotToSub(sub, lsSnapshot, isAdminAccount, poolTracked, nowTs = null) {
+  if (!lsSnapshot || typeof lsSnapshot !== "object") {
+    return { applied: false, reason: "empty" };
+  }
+  const bucketsIn = lsSnapshot.buckets;
+  if (!bucketsIn || typeof bucketsIn !== "object" || Object.keys(bucketsIn).length === 0) {
+    return { applied: false, reason: "no_buckets" };
+  }
+
+  const curNow = nowTs === null ? Date.now() / 1000.0 : Number(nowTs);
+  const googleEmail = String(lsSnapshot.googleEmail || "").trim().toLowerCase();
+  let primaryEmail = String(sub.primaryGoogleEmail || "").trim().toLowerCase();
+
+  if (!googleEmail && !isAdminAccount && primaryEmail) {
+    const knownResets = new Set();
+    for (const bk of ["gemini", "claudeGpt"]) {
+      const bs = sub[bk] && typeof sub[bk] === "object" ? sub[bk] : {};
+      for (const rk of ["live5hResetIso", "live7dResetIso"]) {
+        if (bs[rk]) knownResets.add(String(bs[rk]));
+      }
+    }
+    let matchedReset = false;
+    for (const bk of ["gemini", "claudeGpt"]) {
+      const bi = bucketsIn[bk];
+      if (bi && typeof bi === "object") {
+        for (const [, wi] of extractLsWindows(bi, curNow)) {
+          const rt = String(wi.resetTime || "").trim();
+          if (rt && knownResets.has(rt)) {
+            matchedReset = true;
+            break;
+          }
+        }
+      }
+      if (matchedReset) break;
+    }
+    if (!matchedReset) {
+      return { applied: false, ignored: "missing_email_non_admin" };
+    }
+  }
+
+  if (googleEmail) {
+    if (isAdminAccount || !primaryEmail) {
+      sub.primaryGoogleEmail = googleEmail;
+      primaryEmail = googleEmail;
+    } else if (primaryEmail !== googleEmail) {
+      return { applied: false, ignored: "non_primary_email", googleEmail };
+    }
+  }
+
+  const results = [];
+  for (const bkey of ["gemini", "claudeGpt"]) {
+    const bInfo = bucketsIn[bkey];
+    if (!bInfo || typeof bInfo !== "object") continue;
+    if (!sub[bkey] || typeof sub[bkey] !== "object") sub[bkey] = {};
+    const bSub = sub[bkey];
+    const tracked = (poolTracked && poolTracked[bkey]) || {};
+
+    for (const [winKey, wInfo] of extractLsWindows(bInfo, curNow)) {
+      const rawFrac = wInfo.remainingFraction !== undefined && wInfo.remainingFraction !== null
+        ? Number(wInfo.remainingFraction)
+        : 1.0;
+      const remFrac = Math.max(0.0, Math.min(1.0, rawFrac));
+      const remPct = Math.round(remFrac * 1000000) / 10000;
+      const resetIso = String(wInfo.resetTime || "").trim();
+      const resetTs = resetIso ? parseIsoTs(resetIso) : 0.0;
+
+      const is5h = winKey === "5h";
+      const endK = is5h ? "session5hEnd" : "weekly7dEnd";
+      const startK = is5h ? "session5hStart" : "weekly7dStart";
+      const offK = is5h ? "baselineOffset5h" : "baselineOffset7d";
+      const offCK = is5h ? "baselineCycle5hStart" : "baselineCycle7dStart";
+      const liveRemK = is5h ? "live5hRemainingPct" : "live7dRemainingPct";
+      const liveRstK = is5h ? "live5hResetIso" : "live7dResetIso";
+      const liveUpdK = is5h ? "live5hUpdatedAt" : "live7dUpdatedAt";
+      const lastRemK = is5h ? "lastRealRemaining5h" : "lastRealRemaining7d";
+      const limK = is5h ? "limit5h" : "limit7d";
+      const confK = is5h ? "confidence5h" : "confidence7d";
+      const smpK = is5h ? "samples5h" : "samples7d";
+      const splitK = is5h ? "baselineSplit5h" : "baselineSplit7d";
+
+      if ((!resetIso || resetIso.startsWith("1970-") || resetTs <= 0.0) && remPct >= 99.9) {
+        bSub[endK] = null;
+        bSub[startK] = null;
+        bSub[offK] = 0.0;
+        bSub[offCK] = null;
+        delete bSub[splitK];
+        bSub[liveRemK] = 100.0;
+        bSub[liveRstK] = null;
+        bSub[liveUpdK] = utcIso(curNow);
+        bSub[lastRemK] = 100.0;
+        results.push({
+          bucket: bkey,
+          window: winKey,
+          updatedCapacity: false,
+          method: "idle_100",
+          impliedLimit: null,
+          newLimit: Number(bSub[limK] || (is5h ? 96.0 : 320.0)),
+          baselineOffset: 0.0,
+          confidence: parseInt(bSub[confK] || 0, 10),
+          sampleCount: Array.isArray(bSub[smpK]) ? bSub[smpK].length : 0,
+        });
+        continue;
+      }
+
+      if (resetTs <= curNow) continue;
+
+      const winSec = is5h ? WINDOW_5H_SEC : WINDOW_7D_SEC;
+      const cycleStartIso = utcIso(resetTs - winSec);
+      if (bSub[endK] && bSub[endK] !== resetIso) {
+        bSub[offK] = 0.0;
+        bSub[offCK] = null;
+        delete bSub[splitK];
+      }
+      bSub[endK] = resetIso;
+      bSub[startK] = cycleStartIso;
+      bSub[liveRemK] = remPct;
+      bSub[liveRstK] = resetIso;
+      bSub[liveUpdK] = utcIso(curNow);
+      const trackedVal = Number((is5h ? tracked.tracked5h : tracked.tracked7d) || 0);
+      const res = applySmartCalibration(
+        bSub,
+        winKey,
+        trackedVal,
+        cycleStartIso,
+        remPct,
+        curNow,
+        "ls_auto",
+        false,
+        resetIso
+      );
+      results.push({ bucket: bkey, ...res });
+    }
+  }
+
+  if (results.length > 0) {
+    sub.calibrated = true;
+    sub.lastCalibratedAt = utcIso(curNow);
+    sub.lastLsSyncAt = utcIso(curNow);
+    sub.lastCalibrationResult = results;
+  }
+
+  return { applied: results.length > 0, results };
 }
 
 export function evaluatePolicy(accountStatus, rawModel = "", isSubagentHeavy = false) {

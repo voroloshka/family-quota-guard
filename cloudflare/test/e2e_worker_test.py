@@ -152,7 +152,7 @@ class TestCloudflareWorkerE2E(unittest.TestCase):
         self.assertEqual(created["account"]["gemini5hPct"], 50.0)
         self.assertEqual(created["account"]["enforcementMode"], "hard_block")
 
-        # 5. Client check with 24.0 Gemini units -> block (>23.8u)
+        # 5. Client check with 50.0 Gemini units -> block (>48.0u)
         ev = {
             "event_id": "cf_ev_1",
             "conv_id": "c1",
@@ -162,28 +162,29 @@ class TestCloudflareWorkerE2E(unittest.TestCase):
             "bucket": "gemini",
             "input_tokens": 1000000,
             "cache_read_tokens": 0,
-            "output_tokens": 2200000,
-            "quota_units": 24.0,
+            "output_tokens": 4800000,
+            "quota_units": 50.0,
         }
         c, chk = _http(
             "POST",
             f"{self.base}/api/v1/client/check",
-            {"events": [ev], "modelName": "gemini-4-neon", "hostname": "PC-SIS"},
+            {"events": [ev], "modelName": "gemini-4-neon", "hostname": "PC-SIS", "deviceId": "dev_sis_1"},
             headers={"X-Account-Token": sis_tok},
         )
         self.assertEqual(c, 200)
         self.assertEqual(chk["decision"]["action"], "block")
 
-        # Idempotent duplicate
+        # Idempotent duplicate & second device on same account
         c, chk2 = _http(
             "POST",
             f"{self.base}/api/v1/client/check",
-            {"events": [ev], "modelName": "gemini-4-neon"},
+            {"events": [ev], "modelName": "gemini-4-neon", "hostname": "PC-SIS-2", "deviceId": "dev_sis_2"},
             headers={"X-Account-Token": sis_tok},
         )
-        self.assertEqual(chk2["account"]["gemini"]["session5h"]["usedUnits"], 24.0)
+        self.assertEqual(chk2["account"]["gemini"]["session5h"]["usedUnits"], 50.0)
+        self.assertEqual(chk2["account"]["deviceCount"], 2)
 
-        # Admin account independent at 0.0 units, familyUsedUnits == 24.0
+        # Admin account independent at 0.0 units, familyUsedUnits == 50.0
         c, adm_chk = _http(
             "POST",
             f"{self.base}/api/v1/client/check",
@@ -193,9 +194,25 @@ class TestCloudflareWorkerE2E(unittest.TestCase):
         self.assertEqual(c, 200)
         self.assertEqual(adm_chk["decision"]["action"], "allow")
         self.assertEqual(adm_chk["account"]["gemini"]["session5h"]["usedUnits"], 0.0)
-        self.assertEqual(adm_chk["account"]["gemini"]["session5h"]["familyUsedUnits"], 24.0)
+        self.assertEqual(adm_chk["account"]["gemini"]["session5h"]["familyUsedUnits"], 50.0)
 
-        # 6. Calibrate manual + usageText
+        # Disable dev_sis_2 -> blocks dev_sis_2 specifically
+        c, _ = _http(
+            "PATCH",
+            f"{self.base}/api/v1/admin/accounts/{created['account']['id']}/devices/dev_sis_2",
+            {"enabled": False},
+            headers={"X-Admin-Token": self.admin_token},
+        )
+        self.assertEqual(c, 200)
+        c, d2_chk = _http(
+            "POST",
+            f"{self.base}/api/v1/client/check",
+            {"events": [], "modelName": "gemini-4-neon", "deviceId": "dev_sis_2"},
+            headers={"X-Account-Token": sis_tok},
+        )
+        self.assertEqual(d2_chk["decision"]["thresholdBucket"], "device_disabled")
+
+        # 6. Calibrate manual + usageText (40% used = 50.0u -> limit5h = 125.0u)
         c, cal = _http(
             "POST",
             f"{self.base}/api/v1/admin/calibrate",
@@ -203,7 +220,7 @@ class TestCloudflareWorkerE2E(unittest.TestCase):
             headers={"X-Admin-Token": self.admin_token},
         )
         self.assertEqual(c, 200)
-        self.assertEqual(cal["subscription"]["gemini"]["limit5h"], 60.0)
+        self.assertEqual(cal["subscription"]["gemini"]["limit5h"], 125.0)
 
         c, cal_txt = _http(
             "POST",
@@ -234,10 +251,15 @@ class TestCloudflareWorkerE2E(unittest.TestCase):
             encoding="utf-8",
         )
         env = dict(os.environ)
+        env["HOME"] = str(self.tmp.name)
+        env["USERPROFILE"] = str(self.tmp.name)
         env["PLUGIN_ROOT"] = str(PLUGIN_ROOT)
         env["PLUGIN_DATA"] = str(pdata)
+        env.pop("ANTIGRAVITY_LS_ADDRESS", None)
+        env.pop("ANTIGRAVITY_CSRF_TOKEN", None)
+        env["FQG_DISABLE_LS"] = "1"
 
-        # Sister has 24.0 / 30.0 = 80% -> warn!
+        # Sister has 50.0 / 62.5 = 80% -> warn!
         p_warn = subprocess.run(
             [sys.executable, str(PLUGIN_ROOT / "hooks" / "quota_hook.py"), "pre_invocation"],
             input=json.dumps({"conversationId": "conv-cf-1", "modelName": "gemini-4-neon"}),
@@ -251,17 +273,24 @@ class TestCloudflareWorkerE2E(unittest.TestCase):
         self.assertIn("injectSteps", out_warn)
         self.assertNotIn("terminationBehavior", out_warn)
 
-        # 9. Auto-calibration on quota_exhausted + MCP calibrate_quota tool
-        c, _ = _http(
+        # 9. LS auto-calibration + 5h/7d planPct + MCP resetCalibration
+        reset_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 4 * 3600))
+        c, cal_ls = _http(
             "POST",
-            f"{self.base}/api/v1/client/report-event",
-            {"eventType": "quota_exhausted", "details": {"bucket": "gemini", "rawModel": "gemini-4-neon"}},
-            headers={"X-Account-Token": sis_tok},
+            f"{self.base}/api/v1/admin/calibrate",
+            {
+                "lsSnapshot": {
+                    "googleEmail": "owner@gmail.com",
+                    "buckets": {"gemini": {"remainingFraction": 0.60, "resetTime": reset_iso}},
+                }
+            },
+            headers={"X-Admin-Token": self.admin_token},
         )
         self.assertEqual(c, 200)
-        c, ov = _http("GET", f"{self.base}/api/v1/admin/overview", headers={"X-Admin-Token": self.admin_token})
-        self.assertEqual(c, 200)
-        self.assertGreater(ov["overview"]["familyPool"]["gemini"]["session5h"]["confidence"], 80)
+        sis_ov = next(a for a in cal_ls["overview"]["accounts"] if a["id"] == created["account"]["id"])
+        self.assertEqual(sis_ov["gemini"]["session5h"]["quotaSource"], "google_ls")
+        self.assertEqual(sis_ov["gemini"]["session5h"]["planPct"], 40.0)
+        self.assertGreater(sis_ov["gemini"]["weekly7d"]["planPct"], 0.0)
 
         (pdata / "client-config.json").write_text(
             json.dumps({"serverUrl": self.base, "accountToken": sis_tok, "adminToken": self.admin_token}),
@@ -286,7 +315,7 @@ class TestCloudflareWorkerE2E(unittest.TestCase):
         self.assertEqual(pmcp.returncode, 0)
         mcp_res = json.loads(pmcp.stdout.strip())
         self.assertTrue(mcp_res["result"]["structuredContent"]["ok"])
-        self.assertEqual(mcp_res["result"]["structuredContent"]["subscription"]["gemini"]["limit5h"], 47.6)
+        self.assertEqual(mcp_res["result"]["structuredContent"]["subscription"]["gemini"]["limit5h"], 96.0)
 
 
 if __name__ == "__main__":

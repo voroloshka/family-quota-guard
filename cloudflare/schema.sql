@@ -26,16 +26,36 @@ CREATE TABLE IF NOT EXISTS accounts (
     bonus_gemini_7d REAL NOT NULL DEFAULT 0.0,
     bonus_claude_5h REAL NOT NULL DEFAULT 0.0,
     bonus_claude_7d REAL NOT NULL DEFAULT 0.0,
+    reset_gemini_ts REAL NOT NULL DEFAULT 0.0,
+    reset_claude_ts REAL NOT NULL DEFAULT 0.0,
     last_seen_at TEXT,
     last_hostname TEXT,
     last_model TEXT,
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS account_devices (
+    device_id TEXT NOT NULL,
+    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    device_name TEXT NOT NULL DEFAULT '',
+    hostname TEXT NOT NULL DEFAULT '',
+    platform TEXT NOT NULL DEFAULT '',
+    plugin_version TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    first_seen_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    last_model TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (account_id, device_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_devices_account ON account_devices(account_id, last_seen_at DESC);
+
 CREATE TABLE IF NOT EXISTS usage_events (
     event_id TEXT PRIMARY KEY,
     account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
     conv_id TEXT NOT NULL DEFAULT '',
+    device_id TEXT NOT NULL DEFAULT '',
+    hostname TEXT NOT NULL DEFAULT '',
     ts REAL NOT NULL,
     raw_model TEXT NOT NULL DEFAULT '',
     model_label TEXT NOT NULL DEFAULT '',
@@ -47,6 +67,7 @@ CREATE TABLE IF NOT EXISTS usage_events (
 );
 
 CREATE INDEX IF NOT EXISTS idx_usage_acc_bucket_ts ON usage_events(account_id, bucket, ts);
+CREATE INDEX IF NOT EXISTS idx_usage_acc_dev_bucket_ts ON usage_events(account_id, device_id, bucket, ts);
 CREATE INDEX IF NOT EXISTS idx_usage_bucket_ts ON usage_events(bucket, ts);
 
 CREATE TABLE IF NOT EXISTS audit_log (

@@ -8,11 +8,14 @@ import {
   SUBSCRIPTION_PRESETS,
   WINDOW_5H_SEC,
   WINDOW_7D_SEC,
+  applyLsSnapshotToSub,
   applySmartCalibration,
   computeCycleBounds,
   evaluatePolicy,
   parseDurationToSec,
+  parseIsoTs,
   parseUsageText,
+  previewSubWithLsBounds,
   utcIso,
 } from "./quota_core.js";
 import { WEB_ADMIN_HTML } from "./web_admin_html.js";
@@ -235,12 +238,16 @@ async function computeBucketStats(db, sub, nowSec, accountRow = null) {
 
   for (const bucket of ["gemini", "claudeGpt"]) {
     const bSub = sub[bucket] || {};
-    const limit5h = Number(bSub.limit5h || 47.6);
-    const limit7d = Number(bSub.limit7d || 247.1);
+    const limit5h = Number(bSub.limit5h || 96.0);
+    const limit7d = Number(bSub.limit7d || 320.0);
+    const accResetTs = accountRow
+      ? Number((bucket === "claudeGpt" ? accountRow.reset_claude_ts : accountRow.reset_gemini_ts) || 0.0)
+      : 0.0;
 
     const res = await db
       .prepare(
-        `SELECT account_id, ts, model_label, input_tokens, cache_read_tokens, output_tokens, quota_units
+        `SELECT account_id, device_id, hostname, ts, model_label,
+                input_tokens, cache_read_tokens, output_tokens, quota_units
          FROM usage_events
          WHERE bucket = ? AND ts >= ?
          ORDER BY ts ASC`
@@ -251,68 +258,224 @@ async function computeBucketStats(db, sub, nowSec, accountRow = null) {
     const rows = res.results || [];
     const allTs = rows.map((r) => Number(r.ts));
 
-    const [s5Start, s5Reset, s5Active] = computeCycleBounds(allTs, bSub.session5hStart, WINDOW_5H_SEC, nowSec);
-    const [w7Start, w7Reset, w7Active] = computeCycleBounds(allTs, bSub.weekly7dStart, WINDOW_7D_SEC, nowSec);
+    const [s5Start, s5Reset, s5Active] = computeCycleBounds(allTs, bSub.session5hStart, WINDOW_5H_SEC, nowSec, bSub.session5hEnd);
+    const [w7Start, w7Reset, w7Active] = computeCycleBounds(allTs, bSub.weekly7dStart, WINDOW_7D_SEC, nowSec, bSub.weekly7dEnd);
 
     const agg = (
       startTs,
+      endTsLimit,
       limitTotal,
       sharePct,
       bonusUnits,
       baselineOffset,
       baselineCycleIso,
       confidence,
-      sampleCount
+      sampleCount,
+      liveRemPct,
+      liveResetIso,
+      liveUpdatedIso,
+      cycleEndIso,
+      baselineSplit = null
     ) => {
+      const cycleIso = startTs !== null ? utcIso(startTs) : null;
+      const liveUpdatedTs = liveUpdatedIso ? parseIsoTs(liveUpdatedIso) : 0.0;
+      const liveResetTs = liveResetIso ? parseIsoTs(liveResetIso) : 0.0;
+      const latestEvTs = rows.length > 0 ? Number(rows[rows.length - 1].ts) : 0.0;
+      let hasLiveLs = false;
+      if (liveRemPct !== null && liveRemPct !== undefined && liveUpdatedTs > 0.0) {
+        if (liveResetTs > 0.0) {
+          hasLiveLs =
+            liveResetTs > nowSec &&
+            (startTs === null || liveUpdatedTs >= startTs - 60.0) &&
+            (!cycleEndIso || liveResetIso === cycleEndIso);
+        } else {
+          hasLiveLs = nowSec - liveUpdatedTs <= 43200.0 && latestEvTs <= liveUpdatedTs + 2.0;
+        }
+      }
+
+      let splitActive = false;
+      if (baselineSplit && typeof baselineSplit === "object" && Number(baselineSplit.anchorTs || 0) > 0 && Number(baselineSplit.initialUsedPct || 0) > 0) {
+        if (baselineSplit.cycleEndIso) {
+          splitActive =
+            parseIsoTs(baselineSplit.cycleEndIso) > nowSec &&
+            (!cycleEndIso || cycleEndIso === baselineSplit.cycleEndIso);
+        } else if (baselineSplit.cycleStartIso) {
+          splitActive = cycleIso === baselineSplit.cycleStartIso;
+        }
+      }
+      const anchorTs = splitActive ? Number(baselineSplit.anchorTs) : 0.0;
+
       let famUnits = 0.0;
-      let famTokens = 0;
+      let confFamUnits = 0.0;
+      let unconfFamUnits = 0.0;
+      let famUncached = 0;
+      let famCache = 0;
       let famCalls = 0;
       let accUnits = 0.0;
-      let accTokens = 0;
+      let confAccUnits = 0.0;
+      let unconfAccUnits = 0.0;
+      let accUncached = 0;
+      let accCache = 0;
       let accCalls = 0;
       const byModel = new Map();
+      const byDev = new Map();
 
       if (startTs !== null) {
         for (const r of rows) {
           const tsVal = Number(r.ts);
           if (tsVal < startTs || tsVal > nowSec) continue;
+          if (endTsLimit !== null && tsVal > endTsLimit) continue;
+          if (splitActive && tsVal <= anchorTs) continue;
           const u = Number(r.quota_units || 0);
-          const toks =
-            Number(r.input_tokens || 0) + Number(r.cache_read_tokens || 0) + Number(r.output_tokens || 0);
+          const uncached = Number(r.input_tokens || 0) + Number(r.output_tokens || 0);
+          const cache = Number(r.cache_read_tokens || 0);
           famUnits += u;
-          famTokens += toks;
+          if (splitActive) {
+            if (tsVal <= liveUpdatedTs) confFamUnits += u;
+            else unconfFamUnits += u;
+          }
+          famUncached += uncached;
+          famCache += cache;
           famCalls += 1;
 
-          if (accountRow && r.account_id === accountRow.id) {
+          if (accountRow && r.account_id === accountRow.id && tsVal > accResetTs) {
             accUnits += u;
-            accTokens += toks;
+            if (splitActive) {
+              if (tsVal <= liveUpdatedTs) confAccUnits += u;
+              else unconfAccUnits += u;
+            }
+            accUncached += uncached;
+            accCache += cache;
             accCalls += 1;
             const ml = String(r.model_label || "Unknown");
             let m = byModel.get(ml);
             if (!m) {
-              m = { model: ml, calls: 0, tokens: 0, units: 0.0 };
+              m = { model: ml, calls: 0, tokens: 0, uncachedTokens: 0, cacheTokens: 0, units: 0.0 };
               byModel.set(ml, m);
             }
             m.calls += 1;
-            m.tokens += toks;
+            m.tokens += uncached + cache;
+            m.uncachedTokens += uncached;
+            m.cacheTokens += cache;
             m.units += u;
+
+            const did = String(r.device_id || "") || `legacy_${String(r.hostname || "default").toLowerCase()}`;
+            let d = byDev.get(did);
+            if (!d) {
+              d = { deviceId: did, calls: 0, uncachedTokens: 0, cacheTokens: 0, units: 0.0 };
+              byDev.set(did, d);
+            }
+            d.calls += 1;
+            d.uncachedTokens += uncached;
+            d.cacheTokens += cache;
+            d.units += u;
           }
         }
       }
 
-      const cycleIso = startTs !== null ? utcIso(startTs) : null;
-      const activeOffset = (cycleIso && baselineCycleIso === cycleIso) ? Number(baselineOffset || 0) : 0.0;
-      const effectiveFamUnits = famUnits + activeOffset;
-
       const personalLimit = Math.max(0.001, limitTotal * (sharePct / 100.0) + bonusUnits);
-      const famPct = limitTotal > 0 ? round1((effectiveFamUnits / limitTotal) * 100.0) : 0.0;
-      const personalPct = accountRow ? round1((accUnits / personalLimit) * 100.0) : famPct;
-      const planPct = accountRow && limitTotal > 0 ? round1((accUnits / limitTotal) * 100.0) : famPct;
+      let quotaSource, effectiveFamUnits, activeOffset, famPct, famRemPct, planPct, personalPct, scaleRatio, outUsedUnits;
+
+      if (splitActive) {
+        const initUsedPct = Number(baselineSplit.initialUsedPct);
+        const accInitShare = !accountRow
+          ? 1.0
+          : accResetTs > anchorTs
+          ? 0.0
+          : Number((baselineSplit.accountShares || {})[accountRow.id] || 0.0);
+        const accInitPlanPct = initUsedPct * accInitShare;
+        let accDeltaPlanPct = 0.0;
+        if (hasLiveLs) {
+          const liveUsedPct = Math.max(0.0, 100.0 - Number(liveRemPct));
+          quotaSource = "google_ls";
+          famPct = round1(liveUsedPct);
+          famRemPct = Math.max(0.0, round1(Number(liveRemPct)));
+          effectiveFamUnits = limitTotal * (liveUsedPct / 100.0);
+          activeOffset = round3(effectiveFamUnits - famUnits);
+          const liveDeltaPct = Math.max(0.0, liveUsedPct - initUsedPct);
+          const confAccPlanPct =
+            confFamUnits > 0
+              ? liveDeltaPct > 0
+                ? liveDeltaPct * (confAccUnits / confFamUnits)
+                : limitTotal > 0
+                ? (confAccUnits / limitTotal) * 100.0
+                : 0.0
+              : 0.0;
+          const unconfAccPlanPct = limitTotal > 0 ? (unconfAccUnits / limitTotal) * 100.0 : 0.0;
+          accDeltaPlanPct = confAccPlanPct + unconfAccPlanPct;
+          scaleRatio =
+            famUnits > 0
+              ? (confFamUnits > 0 && liveDeltaPct > 0
+                  ? (liveDeltaPct / 100.0) * limitTotal + unconfFamUnits
+                  : famUnits) / famUnits
+              : 1.0;
+        } else {
+          quotaSource = "token_tracker";
+          const famDeltaPct = limitTotal > 0 ? (famUnits / limitTotal) * 100.0 : 0.0;
+          const totalUsedPct = initUsedPct + famDeltaPct;
+          effectiveFamUnits = limitTotal * (totalUsedPct / 100.0);
+          activeOffset = round3(limitTotal * (initUsedPct / 100.0));
+          famPct = round1(totalUsedPct);
+          famRemPct = Math.max(0.0, round1(100.0 - famPct));
+          accDeltaPlanPct = limitTotal > 0 ? (accUnits / limitTotal) * 100.0 : 0.0;
+          scaleRatio = 1.0;
+        }
+        const rawAccPlanPct = accInitPlanPct + accDeltaPlanPct;
+        const effAccUnits = limitTotal * (rawAccPlanPct / 100.0);
+        planPct = accountRow ? round1(rawAccPlanPct) : famPct;
+        personalPct = accountRow ? round1((effAccUnits / personalLimit) * 100.0) : famPct;
+        outUsedUnits = round3(effAccUnits);
+      } else if (hasLiveLs) {
+        const liveUsedPct = Math.max(0.0, 100.0 - Number(liveRemPct));
+        const realFamUnits = limitTotal * (liveUsedPct / 100.0);
+        quotaSource = "google_ls";
+        famPct = round1(liveUsedPct);
+        famRemPct = Math.max(0.0, round1(Number(liveRemPct)));
+        effectiveFamUnits = realFamUnits;
+        activeOffset = round3(realFamUnits - famUnits);
+        if (famUnits > 0.0) {
+          const rawAccPlanPct = liveUsedPct * (accUnits / famUnits);
+          planPct = accountRow ? round1(rawAccPlanPct) : famPct;
+          const effSharePct = Math.min(100.0, sharePct + (bonusUnits / Math.max(0.001, limitTotal)) * 100.0);
+          personalPct = accountRow ? round1((rawAccPlanPct / Math.max(0.1, effSharePct)) * 100.0) : famPct;
+          scaleRatio = realFamUnits / famUnits;
+          outUsedUnits = accountRow ? round3(limitTotal * (rawAccPlanPct / 100.0)) : round3(realFamUnits);
+        } else {
+          planPct = accountRow ? 0.0 : famPct;
+          personalPct = accountRow ? 0.0 : famPct;
+          scaleRatio = 1.0;
+          outUsedUnits = accountRow ? 0.0 : round3(realFamUnits);
+        }
+      } else {
+        quotaSource = "token_tracker";
+        activeOffset = cycleIso && baselineCycleIso === cycleIso ? Number(baselineOffset || 0) : 0.0;
+        effectiveFamUnits = Math.max(0.0, famUnits + activeOffset);
+        famPct = limitTotal > 0 ? round1((effectiveFamUnits / limitTotal) * 100.0) : 0.0;
+        famRemPct = Math.max(0.0, round1(100.0 - famPct));
+        planPct = accountRow && limitTotal > 0 ? round1((accUnits / limitTotal) * 100.0) : famPct;
+        personalPct = accountRow ? round1((accUnits / personalLimit) * 100.0) : famPct;
+        scaleRatio = 1.0;
+        outUsedUnits = round3(accUnits);
+      }
 
       const modelsSorted = Array.from(byModel.values())
         .sort((a, b) => b.units - a.units)
         .slice(0, 8)
         .map((m) => ({ ...m, units: round3(m.units) }));
+
+      const byDevice = {};
+      for (const [did, ds] of byDev.entries()) {
+        const du = ds.units * scaleRatio;
+        byDevice[did] = {
+          deviceId: did,
+          calls: ds.calls,
+          uncachedTokens: ds.uncachedTokens,
+          cacheTokens: ds.cacheTokens,
+          units: round3(ds.units),
+          planPct: limitTotal > 0 ? round1((du / limitTotal) * 100.0) : 0.0,
+          personalPct: personalLimit > 0 ? round1((du / personalLimit) * 100.0) : 0.0,
+        };
+      }
 
       return {
         familyUsedUnits: round3(effectiveFamUnits),
@@ -322,19 +485,26 @@ async function computeBucketStats(db, sub, nowSec, accountRow = null) {
         sampleCount: parseInt(sampleCount || 0, 10),
         familyLimitUnits: round3(limitTotal),
         familyPct: Math.min(999.9, famPct),
-        familyRemainingPct: Math.max(0.0, round1(100.0 - famPct)),
-        familyTokens: famTokens,
+        familyRemainingPct: famRemPct,
+        familyTokens: famUncached + famCache,
+        uncachedFamilyTokens: famUncached,
+        cacheFamilyTokens: famCache,
         familyCalls: famCalls,
-        usedUnits: round3(accUnits),
+        quotaSource,
+        liveUpdatedAt: hasLiveLs ? liveUpdatedIso : null,
+        usedUnits: outUsedUnits,
         personalLimitUnits: round3(personalLimit),
         sharePct: round1(sharePct),
         bonusUnits: round3(bonusUnits),
         personalPct,
         personalRemainingPct: Math.max(0.0, round1(100.0 - personalPct)),
         planPct,
-        tokens: accTokens,
+        tokens: accUncached + accCache,
+        uncachedTokens: accUncached,
+        cacheTokens: accCache,
         calls: accCalls,
         byModel: modelsSorted,
+        byDevice,
       };
     };
 
@@ -358,31 +528,45 @@ async function computeBucketStats(db, sub, nowSec, accountRow = null) {
 
     const d5 = agg(
       s5Start,
+      s5Start !== null ? s5Start + WINDOW_5H_SEC : null,
       limit5h,
       sh5,
       b5,
       bSub.baselineOffset5h,
       bSub.baselineCycle5hStart,
       bSub.confidence5h,
-      Array.isArray(bSub.samples5h) ? bSub.samples5h.length : 0
+      Array.isArray(bSub.samples5h) ? bSub.samples5h.length : 0,
+      bSub.live5hRemainingPct,
+      bSub.live5hResetIso,
+      bSub.live5hUpdatedAt,
+      bSub.session5hEnd,
+      bSub.baselineSplit5h || null
     );
     d5.resetInSec = s5Reset;
     d5.active = s5Active;
     d5.cycleStartIso = s5Start ? utcIso(s5Start) : null;
+    d5.pctPerUnit = Number(bSub.pctPerUnit5h || 1.05);
 
     const d7 = agg(
       w7Start,
+      w7Start !== null ? w7Start + WINDOW_7D_SEC : null,
       limit7d,
       sh7,
       b7,
       bSub.baselineOffset7d,
       bSub.baselineCycle7dStart,
       bSub.confidence7d,
-      Array.isArray(bSub.samples7d) ? bSub.samples7d.length : 0
+      Array.isArray(bSub.samples7d) ? bSub.samples7d.length : 0,
+      bSub.live7dRemainingPct,
+      bSub.live7dResetIso,
+      bSub.live7dUpdatedAt,
+      bSub.weekly7dEnd,
+      bSub.baselineSplit7d || null
     );
     d7.resetInSec = w7Reset;
     d7.active = w7Active;
     d7.cycleStartIso = w7Start ? utcIso(w7Start) : null;
+    d7.pctPerUnit = Number(bSub.pctPerUnit7d || 0.32);
 
     out[bucket] = {
       label: bucket === "claudeGpt" ? "Claude / GPT" : "Gemini",
@@ -395,7 +579,62 @@ async function computeBucketStats(db, sub, nowSec, accountRow = null) {
   return out;
 }
 
-function formatAccountStatus(row, sub, buckets) {
+function formatAccountStatus(row, sub, buckets, devRows = []) {
+  const devicesById = {};
+  for (const dr of devRows) {
+    const did = String(dr.device_id);
+    devicesById[did] = {
+      deviceId: did,
+      deviceName: String(dr.device_name || dr.hostname || did),
+      hostname: String(dr.hostname || ""),
+      platform: String(dr.platform || ""),
+      pluginVersion: String(dr.plugin_version || ""),
+      enabled: Boolean(dr.enabled),
+      firstSeenAt: dr.first_seen_at,
+      lastSeenAt: dr.last_seen_at,
+      lastModel: dr.last_model,
+      gemini5h: { units: 0, planPct: 0, personalPct: 0, calls: 0, uncachedTokens: 0 },
+      gemini7d: { units: 0, planPct: 0, personalPct: 0, calls: 0, uncachedTokens: 0 },
+      claude5h: { units: 0, planPct: 0, personalPct: 0, calls: 0, uncachedTokens: 0 },
+      claude7d: { units: 0, planPct: 0, personalPct: 0, calls: 0, uncachedTokens: 0 },
+    };
+  }
+  for (const [bkey, wkey, dstKey] of [
+    ["gemini", "session5h", "gemini5h"],
+    ["gemini", "weekly7d", "gemini7d"],
+    ["claudeGpt", "session5h", "claude5h"],
+    ["claudeGpt", "weekly7d", "claude7d"],
+  ]) {
+    const byDev = buckets[bkey][wkey].byDevice || {};
+    delete buckets[bkey][wkey].byDevice;
+    for (const [did, st] of Object.entries(byDev)) {
+      if (!devicesById[did]) {
+        devicesById[did] = {
+          deviceId: did,
+          deviceName: did,
+          hostname: "",
+          platform: "",
+          pluginVersion: "",
+          enabled: true,
+          firstSeenAt: null,
+          lastSeenAt: row.last_seen_at,
+          lastModel: "",
+          gemini5h: { units: 0, planPct: 0, personalPct: 0, calls: 0, uncachedTokens: 0 },
+          gemini7d: { units: 0, planPct: 0, personalPct: 0, calls: 0, uncachedTokens: 0 },
+          claude5h: { units: 0, planPct: 0, personalPct: 0, calls: 0, uncachedTokens: 0 },
+          claude7d: { units: 0, planPct: 0, personalPct: 0, calls: 0, uncachedTokens: 0 },
+        };
+      }
+      devicesById[did][dstKey] = {
+        units: st.units,
+        planPct: st.planPct,
+        personalPct: st.personalPct,
+        calls: st.calls,
+        uncachedTokens: st.uncachedTokens,
+      };
+    }
+  }
+  const devicesList = Object.values(devicesById);
   return {
     id: row.id,
     displayName: row.display_name,
@@ -419,6 +658,9 @@ function formatAccountStatus(row, sub, buckets) {
     lastHostname: row.last_hostname,
     lastModel: row.last_model,
     createdAt: row.created_at,
+    deviceCount: devicesList.length,
+    activeDeviceCount: devicesList.filter((d) => d.enabled).length,
+    devices: devicesList,
     gemini: buckets.gemini,
     claudeGpt: buckets.claudeGpt,
     subscription: {
@@ -427,6 +669,8 @@ function formatAccountStatus(row, sub, buckets) {
       calibrated: Boolean(sub.calibrated),
       autoCalibrateOnExhausted: sub.autoCalibrateOnExhausted ?? true,
       lastCalibratedAt: sub.lastCalibratedAt || null,
+      lastLsSyncAt: sub.lastLsSyncAt || null,
+      primaryGoogleEmail: sub.primaryGoogleEmail || null,
     },
   };
 }
@@ -435,7 +679,11 @@ async function buildAccountStatus(db, accountRow, nowSec = null) {
   const curNow = nowSec === null ? Date.now() / 1000.0 : nowSec;
   const { sub } = await ensureSettings(db);
   const buckets = await computeBucketStats(db, sub, curNow, accountRow);
-  return formatAccountStatus(accountRow, sub, buckets);
+  const devRes = await db
+    .prepare("SELECT * FROM account_devices WHERE account_id = ? ORDER BY last_seen_at DESC")
+    .bind(accountRow.id)
+    .all();
+  return formatAccountStatus(accountRow, sub, buckets, devRes.results || []);
 }
 
 async function buildAdminOverview(db, nowSec = null) {
@@ -445,10 +693,17 @@ async function buildAdminOverview(db, nowSec = null) {
   const familyPool = await computeBucketStats(db, sub, curNow, null);
 
   const accRes = await db.prepare("SELECT * FROM accounts ORDER BY is_admin DESC, created_at ASC").all();
+  const devRes = await db.prepare("SELECT * FROM account_devices ORDER BY last_seen_at DESC").all();
+  const devsByAcc = new Map();
+  for (const dr of devRes.results || []) {
+    const list = devsByAcc.get(dr.account_id) || [];
+    list.push(dr);
+    devsByAcc.set(dr.account_id, list);
+  }
   const accounts = [];
   for (const r of accRes.results || []) {
     const buckets = await computeBucketStats(db, sub, curNow, r);
-    accounts.push(formatAccountStatus(r, sub, buckets));
+    accounts.push(formatAccountStatus(r, sub, buckets, devsByAcc.get(r.id) || []));
   }
 
   const auditRes = await db
@@ -482,13 +737,13 @@ async function buildAdminOverview(db, nowSec = null) {
   };
 }
 
-async function ingestEvents(db, accountId, events) {
+async function ingestEvents(db, accountId, events, defaultDeviceId = "", defaultHostname = "") {
   if (!Array.isArray(events) || events.length === 0) return 0;
   const stmt = db.prepare(
     `INSERT OR IGNORE INTO usage_events(
-       event_id, account_id, conv_id, ts, raw_model, model_label,
+       event_id, account_id, conv_id, device_id, hostname, ts, raw_model, model_label,
        bucket, input_tokens, cache_read_tokens, output_tokens, quota_units
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   );
   const stmts = [];
   const nowSec = Date.now() / 1000.0;
@@ -500,6 +755,8 @@ async function ingestEvents(db, accountId, events) {
         eid,
         accountId,
         String(ev.conv_id || ""),
+        String(ev.device_id || defaultDeviceId || ""),
+        String(ev.hostname || defaultHostname || ""),
         Number(ev.ts || nowSec),
         String(ev.raw_model || ""),
         String(ev.model_label || ""),
@@ -512,11 +769,33 @@ async function ingestEvents(db, accountId, events) {
     );
   }
   if (stmts.length === 0) return 0;
-  // D1 batch executes atomically in chunks
   for (let i = 0; i < stmts.length; i += 100) {
     await db.batch(stmts.slice(i, i + 100));
   }
   return stmts.length;
+}
+
+async function applyLsSnapshotD1(db, accountRow, lsSnapshot, nowSec = null) {
+  if (!lsSnapshot || typeof lsSnapshot !== "object") return { applied: false };
+  const curNow = nowSec === null ? Date.now() / 1000.0 : nowSec;
+  const { sub } = await ensureSettings(db);
+  const previewSub = previewSubWithLsBounds(sub, lsSnapshot, curNow);
+  const pool = await computeBucketStats(db, previewSub, curNow, null);
+  const tracked = {
+    gemini: {
+      tracked5h: Number(pool.gemini.session5h.familyTrackedUnits || 0),
+      tracked7d: Number(pool.gemini.weekly7d.familyTrackedUnits || 0),
+    },
+    claudeGpt: {
+      tracked5h: Number(pool.claudeGpt.session5h.familyTrackedUnits || 0),
+      tracked7d: Number(pool.claudeGpt.weekly7d.familyTrackedUnits || 0),
+    },
+  };
+  const res = applyLsSnapshotToSub(sub, lsSnapshot, Boolean(accountRow.is_admin), tracked, curNow);
+  if (res.applied) {
+    await setSetting(db, "subscription", sub);
+  }
+  return res;
 }
 
 async function calibrateBucket(db, data, nowSec = null) {
@@ -534,6 +813,10 @@ async function calibrateBucket(db, data, nowSec = null) {
         "baselineOffset5h", "baselineCycle5hStart", "baselineOffset7d", "baselineCycle7dStart",
         "lastObs5h", "lastObs7d", "samples5h", "samples7d", "confidence5h", "confidence7d",
         "lastRealRemaining5h", "lastRealRemaining7d",
+        "live5hRemainingPct", "live5hResetIso", "live5hUpdatedAt",
+        "live7dRemainingPct", "live7dResetIso", "live7dUpdatedAt",
+        "session5hEnd", "weekly7dEnd", "baselineSplit5h", "baselineSplit7d",
+        "pctPerUnit5h", "pctPerUnit7d",
       ]) {
         delete b[k];
       }
@@ -541,8 +824,81 @@ async function calibrateBucket(db, data, nowSec = null) {
     }
     sub.calibrated = false;
     sub.lastCalibratedAt = null;
+    sub.lastExhaustedAlert = null;
     await setSetting(db, "subscription", sub);
     await logAudit(db, "admin", "calibrate_reset", { plan });
+    return sub;
+  }
+
+  if (data.lsSnapshot && typeof data.lsSnapshot === "object") {
+    const previewSub = previewSubWithLsBounds(sub, data.lsSnapshot, curNow);
+    const pool = await computeBucketStats(db, previewSub, curNow, null);
+    const tracked = {
+      gemini: {
+        tracked5h: Number(pool.gemini.session5h.familyTrackedUnits || 0),
+        tracked7d: Number(pool.gemini.weekly7d.familyTrackedUnits || 0),
+      },
+      claudeGpt: {
+        tracked5h: Number(pool.claudeGpt.session5h.familyTrackedUnits || 0),
+        tracked7d: Number(pool.claudeGpt.weekly7d.familyTrackedUnits || 0),
+      },
+    };
+    const lsRes = applyLsSnapshotToSub(sub, data.lsSnapshot, true, tracked, curNow);
+    await setSetting(db, "subscription", sub);
+    await logAudit(db, "admin", "calibrate_ls", lsRes);
+    return sub;
+  }
+
+  if (data.seedBaselineSplit && typeof data.seedBaselineSplit === "object") {
+    const sp = data.seedBaselineSplit;
+    const bkey = sp.bucket === "claudeGpt" ? "claudeGpt" : "gemini";
+    const wkey = sp.window === "5h" ? "5h" : "7d";
+    const bSub = sub[bkey] || {};
+    sub[bkey] = bSub;
+    const remVal =
+      wkey === "5h"
+        ? bSub.live5hRemainingPct ?? bSub.lastRealRemaining5h
+        : bSub.live7dRemainingPct ?? bSub.lastRealRemaining7d;
+    const initialUsedPct =
+      sp.initialUsedPct !== undefined && sp.initialUsedPct !== null
+        ? Number(sp.initialUsedPct)
+        : Math.max(0.0, Math.round((100.0 - Number(remVal ?? 100.0)) * 10000) / 10000);
+    let accountShares = {};
+    if (sp.accountShares && typeof sp.accountShares === "object") {
+      accountShares = sp.accountShares;
+    } else {
+      let ids = Array.isArray(sp.accountIds) ? sp.accountIds.filter(Boolean) : [];
+      if (ids.length === 0) {
+        const accRes = await db.prepare("SELECT id FROM accounts WHERE enabled = 1").all();
+        ids = (accRes.results || []).map((r) => String(r.id));
+      }
+      if (ids.length > 0) {
+        const w = 1.0 / ids.length;
+        for (const aid of ids) accountShares[aid] = w;
+      }
+    }
+    const splitKey = wkey === "5h" ? "baselineSplit5h" : "baselineSplit7d";
+    const anchorTs = sp.anchorTs !== undefined && sp.anchorTs !== null ? Number(sp.anchorTs) : curNow;
+    bSub[splitKey] = {
+      anchorTs,
+      anchorIso: sp.anchorIso || utcIso(anchorTs),
+      cycleStartIso: sp.cycleStartIso || (wkey === "5h" ? bSub.session5hStart : bSub.weekly7dStart) || null,
+      cycleEndIso:
+        sp.cycleEndIso ||
+        (wkey === "5h"
+          ? bSub.session5hEnd || bSub.live5hResetIso
+          : bSub.weekly7dEnd || bSub.live7dResetIso) ||
+        null,
+      initialUsedPct,
+      accountShares,
+    };
+    await setSetting(db, "subscription", sub);
+    await logAudit(db, "admin", "seed_baseline_split", {
+      bucket: bkey,
+      window: wkey,
+      initialUsedPct,
+      accountShares,
+    });
     return sub;
   }
 
@@ -681,10 +1037,18 @@ export default {
             return jsonResponse(400, { error: `Invalid JSON: ${e.message}` });
           }
 
-          await ingestEvents(db, acc.id, body.events || []);
+          const deviceIdRaw = String(body.deviceId || "").trim();
+          const deviceNameRaw = String(body.deviceName || "").trim();
           const hostname = String(body.hostname || "");
+          const platformName = String(body.platform || "");
+          const pluginVer = String(body.pluginVersion || "");
           const modelName = String(body.modelName || "");
           const isSubHeavy = Boolean(body.isSubagentHeavy);
+          const devId = deviceIdRaw || `legacy_${(hostname || "default").toLowerCase()}`;
+          const dname = deviceNameRaw || hostname || devId;
+          const nowIso = utcIso();
+
+          await ingestEvents(db, acc.id, body.events || [], devId, hostname);
 
           await db
             .prepare(
@@ -694,12 +1058,58 @@ export default {
                    last_model = CASE WHEN ? != '' THEN ? ELSE last_model END
                WHERE id = ?`
             )
-            .bind(utcIso(), hostname, hostname, modelName, modelName, acc.id)
+            .bind(nowIso, hostname, hostname, modelName, modelName, acc.id)
             .run();
+
+          const existingDev = await db
+            .prepare("SELECT enabled FROM account_devices WHERE account_id = ? AND device_id = ?")
+            .bind(acc.id, devId)
+            .first();
+          let devEnabled = true;
+          if (!existingDev) {
+            await db
+              .prepare(
+                `INSERT INTO account_devices(
+                   device_id, account_id, device_name, hostname, platform,
+                   plugin_version, enabled, first_seen_at, last_seen_at, last_model
+                 ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`
+              )
+              .bind(devId, acc.id, dname, hostname, platformName, pluginVer, nowIso, nowIso, modelName)
+              .run();
+          } else {
+            devEnabled = Boolean(existingDev.enabled);
+            await db
+              .prepare(
+                `UPDATE account_devices
+                 SET hostname = CASE WHEN ? != '' THEN ? ELSE hostname END,
+                     platform = CASE WHEN ? != '' THEN ? ELSE platform END,
+                     plugin_version = CASE WHEN ? != '' THEN ? ELSE plugin_version END,
+                     last_seen_at = ?,
+                     last_model = CASE WHEN ? != '' THEN ? ELSE last_model END
+                 WHERE account_id = ? AND device_id = ?`
+              )
+              .bind(hostname, hostname, platformName, platformName, pluginVer, pluginVer, nowIso, modelName, modelName, acc.id, devId)
+              .run();
+          }
+
+          if (body.lsSnapshot && typeof body.lsSnapshot === "object") {
+            await applyLsSnapshotD1(db, acc, body.lsSnapshot);
+          }
 
           const freshAcc = await db.prepare("SELECT * FROM accounts WHERE id = ?").bind(acc.id).first();
           const status = await buildAccountStatus(db, freshAcc || acc);
-          const decision = evaluatePolicy(status, modelName, isSubHeavy);
+          const decision = !devEnabled
+            ? {
+                action: "block",
+                bucket: "gemini",
+                window: null,
+                usedPctOfPersonal: 100.0,
+                usedPctOfPlan: 0.0,
+                resetInSec: 0,
+                thresholdBucket: "device_disabled",
+                reason: `⛔ Устройство «${dname}» отключено администратором.`,
+              }
+            : evaluatePolicy(status, modelName, isSubHeavy);
           const { defaults } = await ensureSettings(db);
 
           return jsonResponse(200, { ok: true, decision, account: status, defaults });
@@ -736,9 +1146,9 @@ export default {
               observed7dUnits: fam7Tracked,
             };
 
-            if (sub.autoCalibrateOnExhausted ?? true) {
+            if ((sub.autoCalibrateOnExhausted ?? true) && details.lsConfirmed) {
               let autoRes = null;
-              if (fam5Tracked >= 0.2 * lim5) {
+              if (fam5Tracked >= 0.65 * lim5) {
                 autoRes = applySmartCalibration(
                   bSub,
                   "5h",
@@ -748,7 +1158,7 @@ export default {
                   nowSec,
                   "auto_exhausted"
                 );
-              } else if (fam7Tracked >= 0.2 * lim7) {
+              } else if (fam7Tracked >= 0.65 * lim7) {
                 autoRes = applySmartCalibration(
                   bSub,
                   "7d",
@@ -940,8 +1350,16 @@ export default {
             sub.planLabel = preset.label;
             if (body.plan !== "custom") {
               for (const bk of ["gemini", "claudeGpt"]) {
-                sub[bk].limit5h = preset.limit5h;
-                sub[bk].limit7d = preset.limit7d;
+                const b = sub[bk] || {};
+                b.limit5h = preset.limit5h;
+                b.limit7d = preset.limit7d;
+                for (const k of [
+                  "baselineOffset5h", "baselineCycle5hStart", "baselineOffset7d", "baselineCycle7dStart",
+                  "lastObs5h", "lastObs7d", "samples5h", "samples7d", "confidence5h", "confidence7d",
+                ]) {
+                  delete b[k];
+                }
+                sub[bk] = b;
               }
               sub.calibrated = false;
             }
@@ -950,17 +1368,27 @@ export default {
           for (const bk of ["gemini", "claudeGpt"]) {
             const bin = body[bk];
             if (bin && typeof bin === "object") {
+              const b = sub[bk] || {};
               if (bin.limit5h !== undefined && Number(bin.limit5h) > 0) {
-                sub[bk].limit5h = round3(Number(bin.limit5h));
+                b.limit5h = round3(Number(bin.limit5h));
+                delete b.samples5h;
+                delete b.lastObs5h;
                 sub.plan = "custom";
                 sub.planLabel = SUBSCRIPTION_PRESETS.custom.label;
               }
               if (bin.limit7d !== undefined && Number(bin.limit7d) > 0) {
-                sub[bk].limit7d = round3(Number(bin.limit7d));
+                b.limit7d = round3(Number(bin.limit7d));
+                delete b.samples7d;
+                delete b.lastObs7d;
                 sub.plan = "custom";
                 sub.planLabel = SUBSCRIPTION_PRESETS.custom.label;
               }
+              sub[bk] = b;
             }
+          }
+
+          if ("primaryGoogleEmail" in body) {
+            sub.primaryGoogleEmail = String(body.primaryGoogleEmail || "").trim().toLowerCase();
           }
 
           if (body.defaults && typeof body.defaults === "object") {
@@ -1026,10 +1454,16 @@ export default {
             if (!row) return jsonResponse(404, { error: "Account not found" });
             const body = await readJsonBody(request);
             const bucket = String(body.bucket || "both");
-            if (bucket === "gemini" || bucket === "claudeGpt") {
-              await db.prepare("DELETE FROM usage_events WHERE account_id = ? AND bucket = ?").bind(accId, bucket).run();
+            const nowTs = Date.now() / 1000.0;
+            if (bucket === "gemini") {
+              await db.prepare("UPDATE accounts SET reset_gemini_ts = ? WHERE id = ?").bind(nowTs, accId).run();
+            } else if (bucket === "claudeGpt") {
+              await db.prepare("UPDATE accounts SET reset_claude_ts = ? WHERE id = ?").bind(nowTs, accId).run();
             } else {
-              await db.prepare("DELETE FROM usage_events WHERE account_id = ?").bind(accId).run();
+              await db
+                .prepare("UPDATE accounts SET reset_gemini_ts = ?, reset_claude_ts = ? WHERE id = ?")
+                .bind(nowTs, nowTs, accId)
+                .run();
             }
             await logAudit(db, accId, "usage_reset", { bucket });
             const fresh = await db.prepare("SELECT * FROM accounts WHERE id = ?").bind(accId).first();
@@ -1038,6 +1472,59 @@ export default {
               account: await buildAccountStatus(db, fresh),
               overview: await buildAdminOverview(db),
             });
+          }
+
+          if (parts.length === 7 && parts[5] === "devices") {
+            const accId = decodeURIComponent(parts[4]);
+            const devId = decodeURIComponent(parts[6]);
+            if (method === "PATCH") {
+              const devRow = await db
+                .prepare("SELECT * FROM account_devices WHERE account_id = ? AND device_id = ?")
+                .bind(accId, devId)
+                .first();
+              if (!devRow) return jsonResponse(404, { error: "Device not found" });
+              const body = await readJsonBody(request);
+              const updates = [];
+              const vals = [];
+              if ("deviceName" in body && String(body.deviceName || "").trim()) {
+                updates.push("device_name = ?");
+                vals.push(String(body.deviceName).trim());
+              }
+              if ("enabled" in body) {
+                updates.push("enabled = ?");
+                vals.push(body.enabled ? 1 : 0);
+              }
+              if (updates.length > 0) {
+                vals.push(accId, devId);
+                await db
+                  .prepare(`UPDATE account_devices SET ${updates.join(", ")} WHERE account_id = ? AND device_id = ?`)
+                  .bind(...vals)
+                  .run();
+                await logAudit(db, accId, "device_updated", { deviceId: devId });
+              }
+              const fresh = await db.prepare("SELECT * FROM accounts WHERE id = ?").bind(accId).first();
+              return jsonResponse(200, {
+                ok: true,
+                account: await buildAccountStatus(db, fresh),
+                overview: await buildAdminOverview(db),
+              });
+            }
+            if (method === "DELETE") {
+              const res = await db
+                .prepare("DELETE FROM account_devices WHERE account_id = ? AND device_id = ?")
+                .bind(accId, devId)
+                .run();
+              if ((res.meta?.changes || 0) === 0) {
+                return jsonResponse(404, { error: "Device not found" });
+              }
+              await logAudit(db, accId, "device_deleted", { deviceId: devId });
+              const fresh = await db.prepare("SELECT * FROM accounts WHERE id = ?").bind(accId).first();
+              return jsonResponse(200, {
+                ok: true,
+                account: await buildAccountStatus(db, fresh),
+                overview: await buildAdminOverview(db),
+              });
+            }
           }
 
           if (parts.length === 5 && method === "PATCH") {

@@ -91,16 +91,26 @@ function renderQuotaCard(title, win, isAdminPool = false) {
   const rem = isAdminPool ? win.familyRemainingPct : win.personalRemainingPct;
   const used = isAdminPool ? win.familyUsedUnits : win.usedUnits;
   const lim = isAdminPool ? win.familyLimitUnits : win.personalLimitUnits;
+  const isLive = win.quotaSource === "google_ls";
+  const uncached = Number((isAdminPool ? win.uncachedFamilyTokens : win.uncachedTokens) ?? win.tokens ?? 0);
+  const cache = Number((isAdminPool ? win.cacheFamilyTokens : win.cacheTokens) ?? 0);
+  const poolBadge = !isAdminPool && isLive
+    ? `<span class="pill ${barCls(Math.max(pct, win.familyPct))}">Пул: ${win.familyRemainingPct}% ост.</span>`
+    : `<span class="pill ${barCls(pct)}">${rem}% ост.</span>`;
   return `
     <div class="card">
       <div class="row between">
         <strong>${esc(title)}</strong>
-        <span class="pill ${barCls(pct)}">${rem}% ост.</span>
+        <div class="row" style="gap:4px">
+          ${isLive ? `<span class="pill live">Google Live</span>` : ""}
+          ${poolBadge}
+        </div>
       </div>
-      <div class="kpi-val mt6">${pct}% <span class="sub">использовано</span></div>
+      <div class="kpi-val mt6">${isAdminPool ? `${pct}%` : `${win.planPct}% <span class="sub">из ${win.sharePct}% вашей доли</span>`}</div>
+      <div class="sub">${isAdminPool ? "использовано семьёй" : `личный лимит: ${pct}% (${used} / ${lim} u)${isLive ? ` · Google пул: ${win.familyPct}% исп.` : ""}`}</div>
       <div class="bar-bg"><div class="bar-fill ${barCls(pct)}" style="width:${Math.min(100, pct)}%"></div></div>
       <div class="row between sub">
-        <span>${used} / ${lim} u ${!isAdminPool ? `(квота ${win.sharePct}%)` : ""}</span>
+        <span>Токены: ${uncached.toLocaleString()}${cache ? ` (+кэш ${cache.toLocaleString()})` : ""}</span>
         <span>Сброс: ${fmtDur(win.resetInSec)}</span>
       </div>
     </div>
@@ -125,6 +135,7 @@ function renderMemberTab() {
     ...(acc.gemini?.session5h?.byModel || []),
     ...(acc.claudeGpt?.session5h?.byModel || []),
   ].sort((a, b) => b.units - a.units).slice(0, 6);
+  const devices = acc.devices || [];
 
   return `
     <div class="card">
@@ -133,6 +144,7 @@ function renderMemberTab() {
           <strong>${esc(acc.displayName)}</strong>
           <span class="pill ${acc.enabled ? "ok" : "danger"}">${acc.enabled ? "Активен" : "Приостановлен"}</span>
           <span class="pill">${modeText(acc.enforcementMode)}</span>
+          <span class="pill">Устройств: ${devices.length}</span>
         </div>
         <div class="sub">${esc(acc.subscription?.planLabel || "Ultra 5x")}</div>
       </div>
@@ -143,13 +155,47 @@ function renderMemberTab() {
       ${renderQuotaCard("Claude / GPT · 5 часов", acc.claudeGpt?.session5h)}
       ${renderQuotaCard("Claude / GPT · 7 дней", acc.claudeGpt?.weekly7d)}
     </div>
+    ${snap.lastTaskEstimate ? (() => {
+      const est = snap.lastTaskEstimate;
+      return `
+        <div class="card">
+          <div class="row between">
+            <div class="card-title" style="margin:0">Оценка задачи перед выполнением (локально)</div>
+            <span class="pill">${esc(est.modelLabel || "")}</span>
+          </div>
+          <div class="sub mt6">Контекст диалога: ${Number(est.contextTokens || 0).toLocaleString()} ток. · Сложность: ${esc(est.complexity || "medium")}</div>
+          <div class="row between mt6">
+            <span>Прогноз: <strong>~${Number(est.estUncachedTokens || 0).toLocaleString()} новых+вывод ток.</strong> <span class="sub">(+${Number(est.estCacheTokens || 0).toLocaleString()} кэш)</span></span>
+            <span><strong>~${est.estPlanPct5h ?? 0}%</strong> (5ч) · <strong>~${est.estPlanPct7d ?? 0}%</strong> (7д)</span>
+          </div>
+        </div>
+      `;
+    })() : ""}
+    ${devices.length ? `
+      <div class="card">
+        <div class="card-title">Устройства аккаунта (${devices.length})</div>
+        <table>
+          <thead><tr><th>ПК</th><th>Gemini (5ч / 7д)</th><th>Claude (5ч / 7д)</th><th>Статус</th></tr></thead>
+          <tbody>
+            ${devices.map(d => `
+              <tr>
+                <td><strong>${esc(d.deviceName || d.hostname)}</strong><div class="sub">${esc(d.lastModel || "")}</div></td>
+                <td>${d.gemini5h?.planPct ?? 0}% / ${d.gemini7d?.planPct ?? 0}% <span class="sub">общей</span></td>
+                <td>${d.claude5h?.planPct ?? 0}% / ${d.claude7d?.planPct ?? 0}% <span class="sub">общей</span></td>
+                <td><span class="pill ${d.enabled ? "ok" : "danger"}">${d.enabled ? "Активен" : "Пауза"}</span></td>
+              </tr>
+            `).join("")}
+          </tbody>
+        </table>
+      </div>
+    ` : ""}
     ${models.length ? `
       <div class="card">
         <div class="card-title">Расход по моделям (текущее окно 5ч)</div>
         <table>
-          <thead><tr><th>Модель</th><th>Вызовы</th><th>Токены</th><th>Units</th></tr></thead>
+          <thead><tr><th>Модель</th><th>Вызовы</th><th>Новые+Вывод</th><th>Units</th></tr></thead>
           <tbody>
-            ${models.map(m => `<tr><td>${esc(m.model)}</td><td>${m.calls}</td><td>${m.tokens.toLocaleString()}</td><td>${m.units}</td></tr>`).join("")}
+            ${models.map(m => `<tr><td>${esc(m.model)}</td><td>${m.calls}</td><td>${Number(m.uncachedTokens ?? m.tokens ?? 0).toLocaleString()}</td><td>${m.units}</td></tr>`).join("")}
           </tbody>
         </table>
       </div>
@@ -196,7 +242,9 @@ function renderAdminTab() {
 
     <div class="grid-2">
       ${renderQuotaCard("Семья Gemini · 5ч", fp.gemini?.session5h, true)}
+      ${renderQuotaCard("Семья Gemini · 7д", fp.gemini?.weekly7d, true)}
       ${renderQuotaCard("Семья Claude/GPT · 5ч", fp.claudeGpt?.session5h, true)}
+      ${renderQuotaCard("Семья Claude/GPT · 7д", fp.claudeGpt?.weekly7d, true)}
     </div>
 
     ${state.createdTokenInfo ? `
@@ -263,42 +311,88 @@ function renderAdminTab() {
             <button class="btn sm primary" id="edSaveBtn">Сохранить</button>
           </div>
         </div>
+        ${(editing.devices && editing.devices.length) ? `
+          <div class="mt8">
+            <div class="card-title">Устройства (${editing.devices.length})</div>
+            <table>
+              <thead><tr><th>ПК</th><th>5ч / 7д (G)</th><th>5ч / 7д (C)</th><th></th></tr></thead>
+              <tbody>
+                ${editing.devices.map(d => `
+                  <tr>
+                    <td><strong>${esc(d.deviceName || d.hostname)}</strong> ${!d.enabled ? '<span class="pill danger">Пауза</span>' : ""}</td>
+                    <td>${d.gemini5h?.planPct ?? 0}% / ${d.gemini7d?.planPct ?? 0}%</td>
+                    <td>${d.claude5h?.planPct ?? 0}% / ${d.claude7d?.planPct ?? 0}%</td>
+                    <td class="row">
+                      <button class="btn sm" data-dev-toggle="${esc(d.deviceId)}" data-dev-en="${d.enabled ? "0" : "1"}">${d.enabled ? "Пауза" : "Вкл"}</button>
+                      <button class="btn sm danger" data-dev-del="${esc(d.deviceId)}">Удал.</button>
+                    </td>
+                  </tr>
+                `).join("")}
+              </tbody>
+            </table>
+          </div>
+        ` : ""}
       </div>
     ` : ""}
 
     <div class="card">
-      <div class="card-title">Участники (${accounts.length})</div>
+      <div class="card-title">Участники (${accounts.length}) · в % от общей подписки</div>
       <table>
-        <thead><tr><th>Имя</th><th>Gemini 5ч</th><th>Claude 5ч</th><th>Режим</th><th></th></tr></thead>
+        <thead><tr><th>Имя / ПК</th><th>Gemini (5ч · 7д)</th><th>Claude/GPT (5ч · 7д)</th><th>Режим</th><th></th></tr></thead>
         <tbody>
-          ${accounts.map(a => `
+          ${accounts.map(a => {
+            const g5 = a.gemini.session5h, g7 = a.gemini.weekly7d;
+            const c5 = a.claudeGpt.session5h, c7 = a.claudeGpt.weekly7d;
+            const devNames = (a.devices || []).map(d => d.deviceName || d.hostname).filter(Boolean).join(", ");
+            return `
             <tr>
-              <td><strong>${esc(a.displayName)}</strong> ${!a.enabled ? '<span class="pill danger">Пауза</span>' : ""}</td>
-              <td>${a.gemini.session5h.personalPct}% / ${a.gemini5hPct}%</td>
-              <td>${a.claudeGpt.session5h.personalPct}% / ${a.claude5hPct}%</td>
+              <td>
+                <strong>${esc(a.displayName)}</strong> ${!a.enabled ? '<span class="pill danger">Пауза</span>' : ""}
+                <div class="sub">${a.deviceCount ?? 0} ПК${devNames ? `: ${esc(devNames)}` : ""}</div>
+              </td>
+              <td>
+                <div class="w-block">
+                  <div>5ч: <strong>${g5.planPct}%</strong> <span class="sub">из ${a.gemini5hPct}% (${g5.personalPct}% личн.)</span></div>
+                  <div class="bar-bg sm"><div class="bar-fill ${barCls(g5.personalPct)}" style="width:${Math.min(100, g5.personalPct)}%"></div></div>
+                </div>
+                <div class="w-block">
+                  <div>7д: <strong>${g7.planPct}%</strong> <span class="sub">из ${a.gemini7dPct}% (${g7.personalPct}% личн.)</span></div>
+                  <div class="bar-bg sm"><div class="bar-fill ${barCls(g7.personalPct)}" style="width:${Math.min(100, g7.personalPct)}%"></div></div>
+                </div>
+              </td>
+              <td>
+                <div class="w-block">
+                  <div>5ч: <strong>${c5.planPct}%</strong> <span class="sub">из ${a.claude5hPct}% (${c5.personalPct}% личн.)</span></div>
+                  <div class="bar-bg sm"><div class="bar-fill ${barCls(c5.personalPct)}" style="width:${Math.min(100, c5.personalPct)}%"></div></div>
+                </div>
+                <div class="w-block">
+                  <div>7д: <strong>${c7.planPct}%</strong> <span class="sub">из ${a.claude7dPct}% (${c7.personalPct}% личн.)</span></div>
+                  <div class="bar-bg sm"><div class="bar-fill ${barCls(c7.personalPct)}" style="width:${Math.min(100, c7.personalPct)}%"></div></div>
+                </div>
+              </td>
               <td><span class="pill">${modeText(a.enforcementMode)}</span></td>
               <td><button class="btn sm" data-edit-id="${esc(a.id)}">Изм.</button></td>
-            </tr>
-          `).join("")}
+            </tr>`;
+          }).join("")}
         </tbody>
       </table>
     </div>
 
     <div class="card">
-      <div class="card-title">Калибровка по реальному остатку (Settings / /usage)</div>
+      <div class="row between mb8">
+        <div>
+          <div class="card-title" style="margin:0">Автокалибровка (Antigravity Live)</div>
+          <div class="sub">${sub.lastLsSyncAt ? `Синхронизация: ${esc(sub.lastLsSyncAt.slice(0,19).replace("T"," "))}` : "Ожидает синхронизации с IDE"}${sub.primaryGoogleEmail ? ` · ${esc(sub.primaryGoogleEmail)}` : ""}</div>
+        </div>
+        <button class="btn sm primary" id="admAutoLsBtn">Автокалибровать сейчас</button>
+      </div>
       <div class="row mb8" style="gap:6px">
-        <span class="pill">Gemini 5ч: точность ${fp.gemini?.session5h?.confidence ?? 0}% (${fp.gemini?.session5h?.sampleCount ?? 0} зам.)</span>
-        <span class="pill">Claude 5ч: точность ${fp.claudeGpt?.session5h?.confidence ?? 0}% (${fp.claudeGpt?.session5h?.sampleCount ?? 0} зам.)</span>
-        ${(fp.gemini?.session5h?.baselineOffsetUnits > 0 || fp.claudeGpt?.session5h?.baselineOffsetUnits > 0) ? `<span class="pill warn">Смещение: G +${fp.gemini?.session5h?.baselineOffsetUnits ?? 0}u · C +${fp.claudeGpt?.session5h?.baselineOffsetUnits ?? 0}u</span>` : ""}
-      </div>
-      <div class="mb8">
-        <label class="row" style="margin:0"><input id="admAutoCalChk" type="checkbox" style="width:auto" ${(sub.autoCalibrateOnExhausted ?? true) ? "checked" : ""} /> Автокалибровка при реальном лимите Google (429)</label>
-      </div>
-      <div class="mb8">
-        <textarea id="admUsageText" rows="2" placeholder="Вставьте вывод /usage или напишите: Gemini: 72% 3ч 40м, Claude: 95% 4ч 50м"></textarea>
+        <span class="pill">Gemini 5ч: ${fp.gemini?.session5h?.confidence ?? 0}% (${fp.gemini?.session5h?.sampleCount ?? 0} зам.)</span>
+        <span class="pill">Gemini 7д: ${fp.gemini?.weekly7d?.confidence ?? 0}% (${fp.gemini?.weekly7d?.sampleCount ?? 0} зам.)</span>
+        <span class="pill">Claude 5ч: ${fp.claudeGpt?.session5h?.confidence ?? 0}% (${fp.claudeGpt?.session5h?.sampleCount ?? 0} зам.)</span>
+        <span class="pill">Claude 7д: ${fp.claudeGpt?.weekly7d?.confidence ?? 0}% (${fp.claudeGpt?.weekly7d?.sampleCount ?? 0} зам.)</span>
       </div>
       <div class="row mb8">
-        <button class="btn sm primary" id="admCalTextBtn">Откалибровать по тексту</button>
         <select id="admPlanSel" style="width:auto">
           <option value="ultra_5x" ${sub.plan==="ultra_5x"?"selected":""}>Ultra 5x</option>
           <option value="ultra_20x" ${sub.plan==="ultra_20x"?"selected":""}>Ultra 20x</option>
@@ -306,20 +400,33 @@ function renderAdminTab() {
           <option value="custom" ${sub.plan==="custom"?"selected":""}>Custom</option>
         </select>
         <button class="btn sm" id="admPlanBtn">Применить план</button>
-      </div>
-      <div class="grid-2 mb8">
-        <div>
-          <label>Пул</label>
-          <select id="admCalBucket"><option value="gemini">Gemini</option><option value="claudeGpt">Claude / GPT</option></select>
-        </div>
-        <div><label>Остаток 5ч (%)</label><input id="admCalRem5" type="number" min="0" max="99.9" step="0.1" placeholder="напр. 72" /></div>
-        <div><label>Сброс 5ч (напр. 3ч 40м)</label><input id="admCalRes5" placeholder="3ч 40м" /></div>
-        <div><label>Остаток 7д (%)</label><input id="admCalRem7" type="number" min="0" max="99.9" step="0.1" placeholder="напр. 88" /></div>
-      </div>
-      <div class="row">
-        <button class="btn sm primary" id="admCalManBtn">Откалибровать</button>
         <button class="btn sm danger" id="admCalResetBtn">Сбросить калибровку</button>
       </div>
+      <details>
+        <summary>Ручная калибровка (резерв по /usage)</summary>
+        <div class="mt8">
+          <div class="mb8">
+            <label class="row" style="margin:0"><input id="admAutoCalChk" type="checkbox" style="width:auto" ${(sub.autoCalibrateOnExhausted ?? true) ? "checked" : ""} /> Автокалибровка при подтверждённом лимите Google</label>
+          </div>
+          <div class="mb8">
+            <textarea id="admUsageText" rows="2" placeholder="Вставьте вывод /usage или напишите: Gemini: 72% 3ч 40м, Claude: 95% 4ч 50м"></textarea>
+          </div>
+          <div class="row mb8">
+            <button class="btn sm primary" id="admCalTextBtn">Откалибровать по тексту</button>
+          </div>
+          <div class="grid-2 mb8">
+            <div>
+              <label>Пул</label>
+              <select id="admCalBucket"><option value="gemini">Gemini</option><option value="claudeGpt">Claude / GPT</option></select>
+            </div>
+            <div><label>Остаток 5ч (%)</label><input id="admCalRem5" type="number" min="0" max="100" step="0.1" placeholder="напр. 72" /></div>
+            <div><label>Сброс 5ч (напр. 3ч 40м)</label><input id="admCalRes5" placeholder="3ч 40м" /></div>
+            <div><label>Остаток 7д (%)</label><input id="admCalRem7" type="number" min="0" max="100" step="0.1" placeholder="напр. 88" /></div>
+            <div><label>Сброс 7д (напр. 4д 2ч)</label><input id="admCalRes7" placeholder="4д 2ч" /></div>
+          </div>
+          <button class="btn sm primary" id="admCalManBtn">Откалибровать вручную</button>
+        </div>
+      </details>
     </div>
   `;
 }
@@ -523,6 +630,42 @@ function render() {
       render();
     };
   }
+  root.querySelectorAll("[data-dev-toggle]").forEach((btn) => {
+    btn.onclick = async () => {
+      const res = await callTool("admin_update_device", {
+        adminToken: state.adminTokenDraft,
+        accountId: state.editingId,
+        deviceId: btn.dataset.devToggle,
+        enabled: btn.dataset.devEn === "1",
+      });
+      if (res.overview) state.adminOverview = res.overview;
+      render();
+    };
+  });
+  root.querySelectorAll("[data-dev-del]").forEach((btn) => {
+    btn.onclick = async () => {
+      const res = await callTool("admin_delete_device", {
+        adminToken: state.adminTokenDraft,
+        accountId: state.editingId,
+        deviceId: btn.dataset.devDel,
+      });
+      if (res.overview) state.adminOverview = res.overview;
+      render();
+    };
+  });
+  const admAutoLsBtn = document.getElementById("admAutoLsBtn");
+  if (admAutoLsBtn) {
+    admAutoLsBtn.onclick = async () => {
+      const res = await callTool("admin_auto_calibrate_ls", { adminToken: state.adminTokenDraft });
+      if (res.ok && res.overview) {
+        state.adminOverview = res.overview;
+        state.statusMsg = "Автокалибровка через Antigravity LS выполнена";
+      } else {
+        state.errMsg = res.error || "Не удалось получить данные от LS";
+      }
+      render();
+    };
+  }
   const admAutoCalChk = document.getElementById("admAutoCalChk");
   if (admAutoCalChk) {
     admAutoCalChk.onchange = async () => {
@@ -556,9 +699,12 @@ function render() {
       const r5 = document.getElementById("admCalRem5").value.trim();
       const r7 = document.getElementById("admCalRem7").value.trim();
       const t5 = document.getElementById("admCalRes5").value.trim();
+      const t7El = document.getElementById("admCalRes7");
+      const t7 = t7El ? t7El.value.trim() : "";
       if (r5 !== "") payload.remaining5hPct = Number(r5);
       if (r7 !== "") payload.remaining7dPct = Number(r7);
       if (t5 !== "") payload.reset5hText = t5;
+      if (t7 !== "") payload.reset7dText = t7;
       const res = await callTool("admin_calibrate", payload);
       if (res.overview) state.adminOverview = res.overview;
       state.statusMsg = "Калибровка применена";

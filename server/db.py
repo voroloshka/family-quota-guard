@@ -25,9 +25,12 @@ from shared.quota_core import (  # noqa: E402
     SUBSCRIPTION_PRESETS,
     WINDOW_5H_SEC,
     WINDOW_7D_SEC,
+    apply_ls_snapshot_to_sub,
     apply_smart_calibration,
     compute_cycle_bounds,
     parse_duration_to_sec,
+    parse_iso_ts,
+    preview_sub_with_ls_bounds,
     utc_iso,
 )
 
@@ -112,6 +115,8 @@ class QuotaDatabase:
                     bonus_gemini_7d REAL NOT NULL DEFAULT 0.0,
                     bonus_claude_5h REAL NOT NULL DEFAULT 0.0,
                     bonus_claude_7d REAL NOT NULL DEFAULT 0.0,
+                    reset_gemini_ts REAL NOT NULL DEFAULT 0.0,
+                    reset_claude_ts REAL NOT NULL DEFAULT 0.0,
                     last_seen_at TEXT,
                     last_hostname TEXT,
                     last_model TEXT,
@@ -121,10 +126,30 @@ class QuotaDatabase:
             )
             cur.execute(
                 """
+                CREATE TABLE IF NOT EXISTS account_devices (
+                    device_id TEXT NOT NULL,
+                    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                    device_name TEXT NOT NULL DEFAULT '',
+                    hostname TEXT NOT NULL DEFAULT '',
+                    platform TEXT NOT NULL DEFAULT '',
+                    plugin_version TEXT NOT NULL DEFAULT '',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    first_seen_at TEXT NOT NULL,
+                    last_seen_at TEXT NOT NULL,
+                    last_model TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (account_id, device_id)
+                );
+                """
+            )
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_devices_account ON account_devices(account_id, last_seen_at DESC);")
+            cur.execute(
+                """
                 CREATE TABLE IF NOT EXISTS usage_events (
                     event_id TEXT PRIMARY KEY,
                     account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
                     conv_id TEXT NOT NULL DEFAULT '',
+                    device_id TEXT NOT NULL DEFAULT '',
+                    hostname TEXT NOT NULL DEFAULT '',
                     ts REAL NOT NULL,
                     raw_model TEXT NOT NULL DEFAULT '',
                     model_label TEXT NOT NULL DEFAULT '',
@@ -136,7 +161,9 @@ class QuotaDatabase:
                 );
                 """
             )
+            self._migrate_schema(cur)
             cur.execute("CREATE INDEX IF NOT EXISTS idx_usage_acc_bucket_ts ON usage_events(account_id, bucket, ts);")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_usage_acc_dev_bucket_ts ON usage_events(account_id, device_id, bucket, ts);")
             cur.execute("CREATE INDEX IF NOT EXISTS idx_usage_bucket_ts ON usage_events(bucket, ts);")
             cur.execute(
                 """
@@ -151,6 +178,19 @@ class QuotaDatabase:
             )
             cur.execute("CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log(id DESC);")
             self._conn.commit()
+
+    def _migrate_schema(self, cur: sqlite3.Cursor) -> None:
+        acc_cols = {r["name"] for r in cur.execute("PRAGMA table_info(accounts)").fetchall()}
+        if "reset_gemini_ts" not in acc_cols:
+            cur.execute("ALTER TABLE accounts ADD COLUMN reset_gemini_ts REAL NOT NULL DEFAULT 0.0")
+        if "reset_claude_ts" not in acc_cols:
+            cur.execute("ALTER TABLE accounts ADD COLUMN reset_claude_ts REAL NOT NULL DEFAULT 0.0")
+
+        ev_cols = {r["name"] for r in cur.execute("PRAGMA table_info(usage_events)").fetchall()}
+        if "device_id" not in ev_cols:
+            cur.execute("ALTER TABLE usage_events ADD COLUMN device_id TEXT NOT NULL DEFAULT ''")
+        if "hostname" not in ev_cols:
+            cur.execute("ALTER TABLE usage_events ADD COLUMN hostname TEXT NOT NULL DEFAULT ''")
 
     def _get_setting(self, key: str) -> dict[str, Any] | None:
         row = self._conn.execute("SELECT value_json FROM settings WHERE key = ?", (key,)).fetchone()
@@ -315,7 +355,13 @@ class QuotaDatabase:
         with self._lock:
             return self._get_setting("defaults") or {}
 
-    def ingest_events(self, account_id: str, events: list[dict[str, Any]]) -> int:
+    def ingest_events(
+        self,
+        account_id: str,
+        events: list[dict[str, Any]],
+        device_id: str = "",
+        hostname: str = "",
+    ) -> int:
         if not events:
             return 0
         inserted = 0
@@ -324,17 +370,21 @@ class QuotaDatabase:
                 eid = str(ev.get("event_id") or "")
                 if not eid:
                     continue
+                ev_dev = str(ev.get("device_id") or device_id or "")
+                ev_host = str(ev.get("hostname") or hostname or "")
                 cur = self._conn.execute(
                     """
                     INSERT OR IGNORE INTO usage_events(
-                        event_id, account_id, conv_id, ts, raw_model, model_label,
+                        event_id, account_id, conv_id, device_id, hostname, ts, raw_model, model_label,
                         bucket, input_tokens, cache_read_tokens, output_tokens, quota_units
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         eid,
                         account_id,
                         str(ev.get("conv_id") or ""),
+                        ev_dev,
+                        ev_host,
                         float(ev.get("ts") or time.time()),
                         str(ev.get("raw_model") or ""),
                         str(ev.get("model_label") or ""),
@@ -350,7 +400,20 @@ class QuotaDatabase:
             self._conn.commit()
         return inserted
 
-    def touch_account(self, account_id: str, hostname: str = "", model_name: str = "") -> None:
+    def touch_device(
+        self,
+        account_id: str,
+        device_id: str = "",
+        device_name: str = "",
+        hostname: str = "",
+        platform: str = "",
+        plugin_version: str = "",
+        model_name: str = "",
+    ) -> bool:
+        """Upsert device row and return whether device is enabled."""
+        dev_id = (device_id or "").strip() or f"legacy_{(hostname or 'default').lower()}"
+        dname = (device_name or hostname or dev_id).strip()
+        now_iso = utc_iso()
         with self._lock:
             self._conn.execute(
                 """
@@ -360,9 +423,74 @@ class QuotaDatabase:
                     last_model = CASE WHEN ? != '' THEN ? ELSE last_model END
                 WHERE id = ?
                 """,
-                (utc_iso(), hostname, hostname, model_name, model_name, account_id),
+                (now_iso, hostname, hostname, model_name, model_name, account_id),
             )
+            existing = self._conn.execute(
+                "SELECT device_name, enabled FROM account_devices WHERE account_id = ? AND device_id = ?",
+                (account_id, dev_id),
+            ).fetchone()
+            if existing is None:
+                self._conn.execute(
+                    """
+                    INSERT INTO account_devices(
+                        device_id, account_id, device_name, hostname, platform,
+                        plugin_version, enabled, first_seen_at, last_seen_at, last_model
+                    ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+                    """,
+                    (dev_id, account_id, dname, hostname, platform, plugin_version, now_iso, now_iso, model_name),
+                )
+                enabled = True
+            else:
+                self._conn.execute(
+                    """
+                    UPDATE account_devices
+                    SET hostname = CASE WHEN ? != '' THEN ? ELSE hostname END,
+                        platform = CASE WHEN ? != '' THEN ? ELSE platform END,
+                        plugin_version = CASE WHEN ? != '' THEN ? ELSE plugin_version END,
+                        last_seen_at = ?,
+                        last_model = CASE WHEN ? != '' THEN ? ELSE last_model END
+                    WHERE account_id = ? AND device_id = ?
+                    """,
+                    (hostname, hostname, platform, platform, plugin_version, plugin_version, now_iso, model_name, model_name, account_id, dev_id),
+                )
+                enabled = bool(existing["enabled"])
             self._conn.commit()
+            return enabled
+
+    def touch_account(self, account_id: str, hostname: str = "", model_name: str = "") -> None:
+        self.touch_device(account_id, hostname=hostname, model_name=model_name)
+
+    def apply_ls_snapshot(
+        self,
+        account_row: dict[str, Any],
+        ls_snapshot: dict[str, Any] | None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        if not isinstance(ls_snapshot, dict):
+            return {"applied": False}
+        cur_now = time.time() if now is None else now
+        with self._lock:
+            sub = self._get_setting("subscription") or {}
+            preview_sub = preview_sub_with_ls_bounds(sub, ls_snapshot, cur_now)
+            pool = self._compute_bucket_stats(preview_sub, cur_now, None)
+            tracked = {
+                bk: {
+                    "tracked5h": float(pool[bk]["session5h"].get("familyTrackedUnits", 0.0)),
+                    "tracked7d": float(pool[bk]["weekly7d"].get("familyTrackedUnits", 0.0)),
+                }
+                for bk in ("gemini", "claudeGpt")
+            }
+            res = apply_ls_snapshot_to_sub(
+                sub,
+                ls_snapshot,
+                bool(account_row.get("is_admin")),
+                tracked,
+                now_ts=cur_now,
+            )
+            if res.get("applied"):
+                self._set_setting("subscription", sub)
+                self._conn.commit()
+            return res
 
     def _compute_bucket_stats(
         self,
@@ -370,18 +498,22 @@ class QuotaDatabase:
         now: float,
         account_row: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Compute family pool stats AND optionally personal account stats for both buckets."""
+        """Compute family pool stats AND optionally personal account + per-device stats."""
         out: dict[str, Any] = {}
         for bucket in ("gemini", "claudeGpt"):
             b_sub = sub.get(bucket) or {}
-            limit_5h = float(b_sub.get("limit5h") or 47.6)
-            limit_7d = float(b_sub.get("limit7d") or 247.1)
+            limit_5h = float(b_sub.get("limit5h") or 96.0)
+            limit_7d = float(b_sub.get("limit7d") or 320.0)
+            acc_reset_ts = float(
+                (account_row.get("reset_claude_ts") if bucket == "claudeGpt" else account_row.get("reset_gemini_ts"))
+                or 0.0
+            ) if account_row else 0.0
 
-            # Query last 8 days of events for this bucket (covers any 7d window)
             cutoff_fetch = now - (WINDOW_7D_SEC + 86400)
             rows = self._conn.execute(
                 """
-                SELECT account_id, ts, model_label, input_tokens, cache_read_tokens, output_tokens, quota_units
+                SELECT account_id, device_id, hostname, ts, model_label,
+                       input_tokens, cache_read_tokens, output_tokens, quota_units
                 FROM usage_events
                 WHERE bucket = ? AND ts >= ?
                 ORDER BY ts ASC
@@ -391,14 +523,15 @@ class QuotaDatabase:
 
             all_ts = [float(r["ts"]) for r in rows]
             s5_start, s5_reset, s5_active = compute_cycle_bounds(
-                all_ts, b_sub.get("session5hStart"), WINDOW_5H_SEC, now
+                all_ts, b_sub.get("session5hStart"), WINDOW_5H_SEC, now, end_iso=b_sub.get("session5hEnd")
             )
             w7_start, w7_reset, w7_active = compute_cycle_bounds(
-                all_ts, b_sub.get("weekly7dStart"), WINDOW_7D_SEC, now
+                all_ts, b_sub.get("weekly7dStart"), WINDOW_7D_SEC, now, end_iso=b_sub.get("weekly7dEnd")
             )
 
             def _agg(
                 start_ts: float | None,
+                end_ts_limit: float | None,
                 limit_total: float,
                 share_pct: float,
                 bonus_units: float,
@@ -406,47 +539,205 @@ class QuotaDatabase:
                 baseline_cycle_iso: str | None,
                 confidence: int,
                 sample_count: int,
+                live_rem_pct: float | None,
+                live_reset_iso: str | None,
+                live_updated_iso: str | None,
+                cycle_end_iso: str | None,
+                baseline_split: dict[str, Any] | None = None,
             ) -> dict[str, Any]:
+                cycle_iso = utc_iso(start_ts) if start_ts is not None else None
+                live_updated_ts = parse_iso_ts(live_updated_iso) if live_updated_iso else 0.0
+                live_reset_ts = parse_iso_ts(live_reset_iso) if live_reset_iso else 0.0
+                latest_ev_ts = float(rows[-1]["ts"]) if rows else 0.0
+                has_live_ls = False
+                if live_rem_pct is not None and live_updated_ts > 0.0:
+                    if live_reset_ts > 0.0:
+                        has_live_ls = (
+                            live_reset_ts > now
+                            and (start_ts is None or live_updated_ts >= start_ts - 60.0)
+                            and (not cycle_end_iso or live_reset_iso == cycle_end_iso)
+                        )
+                    else:
+                        has_live_ls = (now - live_updated_ts) <= 43200.0 and latest_ev_ts <= live_updated_ts + 2.0
+
+                split_active = False
+                if (
+                    isinstance(baseline_split, dict)
+                    and float(baseline_split.get("anchorTs") or 0.0) > 0.0
+                    and float(baseline_split.get("initialUsedPct") or 0.0) > 0.0
+                ):
+                    if baseline_split.get("cycleEndIso"):
+                        split_active = parse_iso_ts(baseline_split["cycleEndIso"]) > now and (
+                            not cycle_end_iso or cycle_end_iso == baseline_split["cycleEndIso"]
+                        )
+                    elif baseline_split.get("cycleStartIso"):
+                        split_active = cycle_iso == baseline_split["cycleStartIso"]
+                anchor_ts = float(baseline_split["anchorTs"]) if split_active else 0.0
+
                 fam_units = 0.0
-                fam_tokens = 0
+                conf_fam_units = 0.0
+                unconf_fam_units = 0.0
+                fam_uncached = 0
+                fam_cache = 0
                 fam_calls = 0
                 acc_units = 0.0
-                acc_tokens = 0
+                conf_acc_units = 0.0
+                unconf_acc_units = 0.0
+                acc_uncached = 0
+                acc_cache = 0
                 acc_calls = 0
                 by_model: dict[str, dict[str, Any]] = {}
+                by_dev: dict[str, dict[str, Any]] = {}
 
                 if start_ts is not None:
                     for r in rows:
                         ts_val = float(r["ts"])
                         if ts_val < start_ts or ts_val > now:
                             continue
+                        if end_ts_limit is not None and ts_val > end_ts_limit:
+                            continue
+                        if split_active and ts_val <= anchor_ts:
+                            continue
                         u = float(r["quota_units"])
-                        toks = int(r["input_tokens"]) + int(r["cache_read_tokens"]) + int(r["output_tokens"])
+                        uncached = int(r["input_tokens"]) + int(r["output_tokens"])
+                        cache = int(r["cache_read_tokens"])
                         fam_units += u
-                        fam_tokens += toks
+                        if split_active:
+                            if ts_val <= live_updated_ts:
+                                conf_fam_units += u
+                            else:
+                                unconf_fam_units += u
+                        fam_uncached += uncached
+                        fam_cache += cache
                         fam_calls += 1
-                        if account_row and r["account_id"] == account_row["id"]:
+                        if account_row and r["account_id"] == account_row["id"] and ts_val > acc_reset_ts:
                             acc_units += u
-                            acc_tokens += toks
+                            if split_active:
+                                if ts_val <= live_updated_ts:
+                                    conf_acc_units += u
+                                else:
+                                    unconf_acc_units += u
+                            acc_uncached += uncached
+                            acc_cache += cache
                             acc_calls += 1
                             ml = str(r["model_label"] or "Unknown")
-                            m = by_model.setdefault(ml, {"model": ml, "calls": 0, "tokens": 0, "units": 0.0})
+                            m = by_model.setdefault(
+                                ml, {"model": ml, "calls": 0, "tokens": 0, "uncachedTokens": 0, "cacheTokens": 0, "units": 0.0}
+                            )
                             m["calls"] += 1
-                            m["tokens"] += toks
+                            m["tokens"] += uncached + cache
+                            m["uncachedTokens"] += uncached
+                            m["cacheTokens"] += cache
                             m["units"] += u
 
-                cycle_iso = utc_iso(start_ts) if start_ts is not None else None
-                active_offset = float(baseline_offset or 0.0) if (cycle_iso and baseline_cycle_iso == cycle_iso) else 0.0
-                effective_fam_units = fam_units + active_offset
+                            did = str(r["device_id"] or "") or f"legacy_{(r['hostname'] or 'default').lower()}"
+                            d = by_dev.setdefault(
+                                did, {"deviceId": did, "calls": 0, "uncachedTokens": 0, "cacheTokens": 0, "units": 0.0}
+                            )
+                            d["calls"] += 1
+                            d["uncachedTokens"] += uncached
+                            d["cacheTokens"] += cache
+                            d["units"] += u
 
                 personal_limit = max(0.001, (limit_total * (share_pct / 100.0)) + bonus_units)
-                fam_pct = round((effective_fam_units / limit_total) * 100.0, 1) if limit_total > 0 else 0.0
-                personal_pct = round((acc_units / personal_limit) * 100.0, 1) if account_row else fam_pct
-                plan_pct = round((acc_units / limit_total) * 100.0, 1) if (account_row and limit_total > 0) else fam_pct
+
+                if split_active:
+                    init_used_pct = float(baseline_split["initialUsedPct"])
+                    if not account_row:
+                        acc_init_share = 1.0
+                    elif acc_reset_ts > anchor_ts:
+                        acc_init_share = 0.0
+                    else:
+                        acc_init_share = float((baseline_split.get("accountShares") or {}).get(account_row["id"]) or 0.0)
+                    acc_init_plan_pct = init_used_pct * acc_init_share
+                    if has_live_ls:
+                        live_used_pct = max(0.0, 100.0 - float(live_rem_pct))
+                        quota_source = "google_ls"
+                        fam_pct = round(live_used_pct, 1)
+                        fam_rem_pct = max(0.0, round(float(live_rem_pct), 1))
+                        effective_fam_units = limit_total * (live_used_pct / 100.0)
+                        active_offset = round(effective_fam_units - fam_units, 3)
+                        live_delta_pct = max(0.0, live_used_pct - init_used_pct)
+                        if conf_fam_units > 0:
+                            if live_delta_pct > 0:
+                                conf_acc_plan_pct = live_delta_pct * (conf_acc_units / conf_fam_units)
+                            else:
+                                conf_acc_plan_pct = (conf_acc_units / limit_total) * 100.0 if limit_total > 0 else 0.0
+                        else:
+                            conf_acc_plan_pct = 0.0
+                        unconf_acc_plan_pct = (unconf_acc_units / limit_total) * 100.0 if limit_total > 0 else 0.0
+                        acc_delta_plan_pct = conf_acc_plan_pct + unconf_acc_plan_pct
+                        if fam_units > 0:
+                            if conf_fam_units > 0 and live_delta_pct > 0:
+                                scale_ratio = ((live_delta_pct / 100.0) * limit_total + unconf_fam_units) / fam_units
+                            else:
+                                scale_ratio = 1.0
+                        else:
+                            scale_ratio = 1.0
+                    else:
+                        quota_source = "token_tracker"
+                        fam_delta_pct = (fam_units / limit_total) * 100.0 if limit_total > 0 else 0.0
+                        total_used_pct = init_used_pct + fam_delta_pct
+                        effective_fam_units = limit_total * (total_used_pct / 100.0)
+                        active_offset = round(limit_total * (init_used_pct / 100.0), 3)
+                        fam_pct = round(total_used_pct, 1)
+                        fam_rem_pct = max(0.0, round(100.0 - fam_pct, 1))
+                        acc_delta_plan_pct = (acc_units / limit_total) * 100.0 if limit_total > 0 else 0.0
+                        scale_ratio = 1.0
+                    raw_acc_plan_pct = acc_init_plan_pct + acc_delta_plan_pct
+                    eff_acc_units = limit_total * (raw_acc_plan_pct / 100.0)
+                    plan_pct = round(raw_acc_plan_pct, 1) if account_row else fam_pct
+                    personal_pct = round((eff_acc_units / personal_limit) * 100.0, 1) if account_row else fam_pct
+                    out_used_units = round(eff_acc_units, 3)
+                elif has_live_ls:
+                    live_used_pct = max(0.0, 100.0 - float(live_rem_pct))
+                    real_fam_units = limit_total * (live_used_pct / 100.0)
+                    quota_source = "google_ls"
+                    fam_pct = round(live_used_pct, 1)
+                    fam_rem_pct = max(0.0, round(float(live_rem_pct), 1))
+                    effective_fam_units = real_fam_units
+                    active_offset = round(real_fam_units - fam_units, 3)
+                    if fam_units > 0.0:
+                        raw_acc_plan_pct = live_used_pct * (acc_units / fam_units)
+                        plan_pct = round(raw_acc_plan_pct, 1) if account_row else fam_pct
+                        eff_share_pct = min(100.0, share_pct + (bonus_units / max(0.001, limit_total)) * 100.0)
+                        personal_pct = round((raw_acc_plan_pct / max(0.1, eff_share_pct)) * 100.0, 1) if account_row else fam_pct
+                        scale_ratio = real_fam_units / fam_units
+                        out_used_units = round(limit_total * (raw_acc_plan_pct / 100.0), 3) if account_row else round(real_fam_units, 3)
+                    else:
+                        plan_pct = 0.0 if account_row else fam_pct
+                        personal_pct = 0.0 if account_row else fam_pct
+                        scale_ratio = 1.0
+                        out_used_units = 0.0 if account_row else round(real_fam_units, 3)
+                else:
+                    quota_source = "token_tracker"
+                    active_offset = float(baseline_offset or 0.0) if (cycle_iso and baseline_cycle_iso == cycle_iso) else 0.0
+                    effective_fam_units = max(0.0, fam_units + active_offset)
+                    fam_pct = round((effective_fam_units / limit_total) * 100.0, 1) if limit_total > 0 else 0.0
+                    fam_rem_pct = max(0.0, round(100.0 - fam_pct, 1))
+                    plan_pct = round((acc_units / limit_total) * 100.0, 1) if (account_row and limit_total > 0) else fam_pct
+                    personal_pct = round((acc_units / personal_limit) * 100.0, 1) if account_row else fam_pct
+                    scale_ratio = 1.0
+                    out_used_units = round(acc_units, 3)
 
                 models_sorted = sorted(by_model.values(), key=lambda x: x["units"], reverse=True)
                 for m in models_sorted:
                     m["units"] = round(m["units"], 3)
+
+                dev_stats: dict[str, dict[str, Any]] = {}
+                for did, ds in by_dev.items():
+                    du = ds["units"] * scale_ratio
+                    d_plan = round((du / limit_total) * 100.0, 1) if limit_total > 0 else 0.0
+                    d_pers = round((du / personal_limit) * 100.0, 1) if personal_limit > 0 else 0.0
+                    dev_stats[did] = {
+                        "deviceId": did,
+                        "calls": ds["calls"],
+                        "uncachedTokens": ds["uncachedTokens"],
+                        "cacheTokens": ds["cacheTokens"],
+                        "units": round(ds["units"], 3),
+                        "planPct": d_plan,
+                        "personalPct": d_pers,
+                    }
 
                 return {
                     "familyUsedUnits": round(effective_fam_units, 3),
@@ -456,19 +747,26 @@ class QuotaDatabase:
                     "sampleCount": int(sample_count or 0),
                     "familyLimitUnits": round(limit_total, 3),
                     "familyPct": min(999.9, fam_pct),
-                    "familyRemainingPct": max(0.0, round(100.0 - fam_pct, 1)),
-                    "familyTokens": fam_tokens,
+                    "familyRemainingPct": fam_rem_pct,
+                    "familyTokens": fam_uncached + fam_cache,
+                    "uncachedFamilyTokens": fam_uncached,
+                    "cacheFamilyTokens": fam_cache,
                     "familyCalls": fam_calls,
-                    "usedUnits": round(acc_units, 3),
+                    "quotaSource": quota_source,
+                    "liveUpdatedAt": live_updated_iso if has_live_ls else None,
+                    "usedUnits": out_used_units,
                     "personalLimitUnits": round(personal_limit, 3),
                     "sharePct": round(share_pct, 1),
                     "bonusUnits": round(bonus_units, 3),
                     "personalPct": personal_pct,
                     "personalRemainingPct": max(0.0, round(100.0 - personal_pct, 1)),
                     "planPct": plan_pct,
-                    "tokens": acc_tokens,
+                    "tokens": acc_uncached + acc_cache,
+                    "uncachedTokens": acc_uncached,
+                    "cacheTokens": acc_cache,
                     "calls": acc_calls,
                     "byModel": models_sorted[:8],
+                    "byDevice": dev_stats,
                 }
 
             if account_row:
@@ -488,6 +786,7 @@ class QuotaDatabase:
 
             d5 = _agg(
                 s5_start,
+                (s5_start + WINDOW_5H_SEC) if s5_start is not None else None,
                 limit_5h,
                 sh5,
                 b5,
@@ -495,13 +794,20 @@ class QuotaDatabase:
                 b_sub.get("baselineCycle5hStart"),
                 int(b_sub.get("confidence5h") or 0),
                 len(b_sub.get("samples5h") or []),
+                b_sub.get("live5hRemainingPct"),
+                b_sub.get("live5hResetIso"),
+                b_sub.get("live5hUpdatedAt"),
+                b_sub.get("session5hEnd"),
+                b_sub.get("baselineSplit5h"),
             )
             d5["resetInSec"] = s5_reset
             d5["active"] = s5_active
             d5["cycleStartIso"] = utc_iso(s5_start) if s5_start else None
+            d5["pctPerUnit"] = float(b_sub.get("pctPerUnit5h") or 1.05)
 
             d7 = _agg(
                 w7_start,
+                (w7_start + WINDOW_7D_SEC) if w7_start is not None else None,
                 limit_7d,
                 sh7,
                 b7,
@@ -509,10 +815,16 @@ class QuotaDatabase:
                 b_sub.get("baselineCycle7dStart"),
                 int(b_sub.get("confidence7d") or 0),
                 len(b_sub.get("samples7d") or []),
+                b_sub.get("live7dRemainingPct"),
+                b_sub.get("live7dResetIso"),
+                b_sub.get("live7dUpdatedAt"),
+                b_sub.get("weekly7dEnd"),
+                b_sub.get("baselineSplit7d"),
             )
             d7["resetInSec"] = w7_reset
             d7["active"] = w7_active
             d7["cycleStartIso"] = utc_iso(w7_start) if w7_start else None
+            d7["pctPerUnit"] = float(b_sub.get("pctPerUnit7d") or 0.32)
 
             out[bucket] = {
                 "label": "Claude / GPT" if bucket == "claudeGpt" else "Gemini",
@@ -528,6 +840,63 @@ class QuotaDatabase:
         with self._lock:
             sub = self._get_setting("subscription") or {}
             buckets = self._compute_bucket_stats(sub, cur_now, account_row)
+            dev_rows = self._conn.execute(
+                "SELECT * FROM account_devices WHERE account_id = ? ORDER BY last_seen_at DESC",
+                (account_row["id"],),
+            ).fetchall()
+
+            devices_by_id: dict[str, dict[str, Any]] = {}
+            for dr in dev_rows:
+                did = str(dr["device_id"])
+                devices_by_id[did] = {
+                    "deviceId": did,
+                    "deviceName": str(dr["device_name"] or dr["hostname"] or did),
+                    "hostname": str(dr["hostname"] or ""),
+                    "platform": str(dr["platform"] or ""),
+                    "pluginVersion": str(dr["plugin_version"] or ""),
+                    "enabled": bool(dr["enabled"]),
+                    "firstSeenAt": dr["first_seen_at"],
+                    "lastSeenAt": dr["last_seen_at"],
+                    "lastModel": dr["last_model"],
+                    "gemini5h": {"units": 0.0, "planPct": 0.0, "personalPct": 0.0, "calls": 0, "uncachedTokens": 0},
+                    "gemini7d": {"units": 0.0, "planPct": 0.0, "personalPct": 0.0, "calls": 0, "uncachedTokens": 0},
+                    "claude5h": {"units": 0.0, "planPct": 0.0, "personalPct": 0.0, "calls": 0, "uncachedTokens": 0},
+                    "claude7d": {"units": 0.0, "planPct": 0.0, "personalPct": 0.0, "calls": 0, "uncachedTokens": 0},
+                }
+
+            for bkey, wkey, dst_key in (
+                ("gemini", "session5h", "gemini5h"),
+                ("gemini", "weekly7d", "gemini7d"),
+                ("claudeGpt", "session5h", "claude5h"),
+                ("claudeGpt", "weekly7d", "claude7d"),
+            ):
+                by_dev = buckets[bkey][wkey].pop("byDevice", {})
+                for did, st in by_dev.items():
+                    if did not in devices_by_id:
+                        devices_by_id[did] = {
+                            "deviceId": did,
+                            "deviceName": did,
+                            "hostname": "",
+                            "platform": "",
+                            "pluginVersion": "",
+                            "enabled": True,
+                            "firstSeenAt": None,
+                            "lastSeenAt": account_row.get("last_seen_at"),
+                            "lastModel": "",
+                            "gemini5h": {"units": 0.0, "planPct": 0.0, "personalPct": 0.0, "calls": 0, "uncachedTokens": 0},
+                            "gemini7d": {"units": 0.0, "planPct": 0.0, "personalPct": 0.0, "calls": 0, "uncachedTokens": 0},
+                            "claude5h": {"units": 0.0, "planPct": 0.0, "personalPct": 0.0, "calls": 0, "uncachedTokens": 0},
+                            "claude7d": {"units": 0.0, "planPct": 0.0, "personalPct": 0.0, "calls": 0, "uncachedTokens": 0},
+                        }
+                    devices_by_id[did][dst_key] = {
+                        "units": st["units"],
+                        "planPct": st["planPct"],
+                        "personalPct": st["personalPct"],
+                        "calls": st["calls"],
+                        "uncachedTokens": st["uncachedTokens"],
+                    }
+
+            devices_list = list(devices_by_id.values())
             return {
                 "id": account_row["id"],
                 "displayName": account_row["display_name"],
@@ -551,6 +920,9 @@ class QuotaDatabase:
                 "lastHostname": account_row["last_hostname"],
                 "lastModel": account_row["last_model"],
                 "createdAt": account_row["created_at"],
+                "deviceCount": len(devices_list),
+                "activeDeviceCount": sum(1 for d in devices_list if d.get("enabled", True)),
+                "devices": devices_list,
                 "gemini": buckets["gemini"],
                 "claudeGpt": buckets["claudeGpt"],
                 "subscription": {
@@ -559,6 +931,8 @@ class QuotaDatabase:
                     "calibrated": bool(sub.get("calibrated", False)),
                     "autoCalibrateOnExhausted": bool(sub.get("autoCalibrateOnExhausted", True)),
                     "lastCalibratedAt": sub.get("lastCalibratedAt"),
+                    "lastLsSyncAt": sub.get("lastLsSyncAt"),
+                    "primaryGoogleEmail": sub.get("primaryGoogleEmail"),
                 },
             }
 
@@ -729,19 +1103,63 @@ class QuotaDatabase:
             return self.build_account_status(new_row), new_tok
 
     def reset_account_usage(self, account_id: str, bucket: str = "both") -> dict[str, Any]:
-        """Clear recent usage events for a single account (admin reset)."""
+        """Reset personal usage counters for one account without corrupting family pool totals."""
+        now_ts = time.time()
         with self._lock:
             row = self._conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
             if not row:
                 raise KeyError("Account not found")
-            if bucket in ("gemini", "claudeGpt"):
-                self._conn.execute("DELETE FROM usage_events WHERE account_id = ? AND bucket = ?", (account_id, bucket))
+            if bucket == "gemini":
+                self._conn.execute("UPDATE accounts SET reset_gemini_ts = ? WHERE id = ?", (now_ts, account_id))
+            elif bucket == "claudeGpt":
+                self._conn.execute("UPDATE accounts SET reset_claude_ts = ? WHERE id = ?", (now_ts, account_id))
             else:
-                self._conn.execute("DELETE FROM usage_events WHERE account_id = ?", (account_id,))
+                self._conn.execute(
+                    "UPDATE accounts SET reset_gemini_ts = ?, reset_claude_ts = ? WHERE id = ?",
+                    (now_ts, now_ts, account_id),
+                )
             self._log_audit(account_id, "usage_reset", {"bucket": bucket})
             self._conn.commit()
             new_row = dict(self._conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone())
             return self.build_account_status(new_row)
+
+    def update_device(self, account_id: str, device_id: str, data: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM account_devices WHERE account_id = ? AND device_id = ?",
+                (account_id, device_id),
+            ).fetchone()
+            if not row:
+                raise KeyError("Device not found")
+            updates: dict[str, Any] = {}
+            if "deviceName" in data and str(data["deviceName"]).strip():
+                updates["device_name"] = str(data["deviceName"]).strip()
+            if "enabled" in data:
+                updates["enabled"] = 1 if data["enabled"] else 0
+            if updates:
+                set_clause = ", ".join(f"{k} = ?" for k in updates)
+                vals = list(updates.values()) + [account_id, device_id]
+                self._conn.execute(
+                    f"UPDATE account_devices SET {set_clause} WHERE account_id = ? AND device_id = ?",
+                    vals,
+                )
+                self._log_audit(account_id, "device_updated", {"deviceId": device_id, **updates})
+                self._conn.commit()
+            acc_row = dict(self._conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone())
+            return self.build_account_status(acc_row)
+
+    def delete_device(self, account_id: str, device_id: str) -> dict[str, Any]:
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM account_devices WHERE account_id = ? AND device_id = ?",
+                (account_id, device_id),
+            )
+            if cur.rowcount == 0:
+                raise KeyError("Device not found")
+            self._log_audit(account_id, "device_deleted", {"deviceId": device_id})
+            self._conn.commit()
+            acc_row = dict(self._conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone())
+            return self.build_account_status(acc_row)
 
     def delete_account(self, account_id: str) -> None:
         with self._lock:
@@ -767,21 +1185,35 @@ class QuotaDatabase:
                 sub["planLabel"] = preset["label"]
                 if plan != "custom":
                     for bk in ("gemini", "claudeGpt"):
-                        sub[bk]["limit5h"] = preset["limit5h"]
-                        sub[bk]["limit7d"] = preset["limit7d"]
+                        b = sub.setdefault(bk, {})
+                        b["limit5h"] = preset["limit5h"]
+                        b["limit7d"] = preset["limit7d"]
+                        for k in (
+                            "baselineOffset5h", "baselineCycle5hStart", "baselineOffset7d", "baselineCycle7dStart",
+                            "lastObs5h", "lastObs7d", "samples5h", "samples7d", "confidence5h", "confidence7d",
+                        ):
+                            b.pop(k, None)
                     sub["calibrated"] = False
 
             for bk in ("gemini", "claudeGpt"):
                 b_in = data.get(bk)
                 if isinstance(b_in, dict):
+                    b = sub.setdefault(bk, {})
                     if "limit5h" in b_in and float(b_in["limit5h"]) > 0:
-                        sub[bk]["limit5h"] = round(float(b_in["limit5h"]), 3)
+                        b["limit5h"] = round(float(b_in["limit5h"]), 3)
+                        b.pop("samples5h", None)
+                        b.pop("lastObs5h", None)
                         sub["plan"] = "custom"
                         sub["planLabel"] = SUBSCRIPTION_PRESETS["custom"]["label"]
                     if "limit7d" in b_in and float(b_in["limit7d"]) > 0:
-                        sub[bk]["limit7d"] = round(float(b_in["limit7d"]), 3)
+                        b["limit7d"] = round(float(b_in["limit7d"]), 3)
+                        b.pop("samples7d", None)
+                        b.pop("lastObs7d", None)
                         sub["plan"] = "custom"
                         sub["planLabel"] = SUBSCRIPTION_PRESETS["custom"]["label"]
+
+            if "primaryGoogleEmail" in data:
+                sub["primaryGoogleEmail"] = str(data["primaryGoogleEmail"] or "").strip().lower()
 
             if isinstance(data.get("defaults"), dict):
                 din = data["defaults"]
@@ -830,12 +1262,87 @@ class QuotaDatabase:
                         "baselineOffset5h", "baselineCycle5hStart", "baselineOffset7d", "baselineCycle7dStart",
                         "lastObs5h", "lastObs7d", "samples5h", "samples7d", "confidence5h", "confidence7d",
                         "lastRealRemaining5h", "lastRealRemaining7d",
+                        "live5hRemainingPct", "live5hResetIso", "live5hUpdatedAt",
+                        "live7dRemainingPct", "live7dResetIso", "live7dUpdatedAt",
+                        "session5hEnd", "weekly7dEnd", "baselineSplit5h", "baselineSplit7d",
+                        "pctPerUnit5h", "pctPerUnit7d",
                     ):
                         b.pop(k, None)
                 sub["calibrated"] = False
                 sub["lastCalibratedAt"] = None
+                sub["lastExhaustedAlert"] = None
                 self._set_setting("subscription", sub)
                 self._log_audit("admin", "calibrate_reset", {"plan": plan})
+                self._conn.commit()
+                return sub
+
+            if isinstance(data.get("lsSnapshot"), dict):
+                preview_sub = preview_sub_with_ls_bounds(sub, data["lsSnapshot"], cur_now)
+                pool = self._compute_bucket_stats(preview_sub, cur_now, None)
+                tracked = {
+                    bk: {
+                        "tracked5h": float(pool[bk]["session5h"].get("familyTrackedUnits", 0.0)),
+                        "tracked7d": float(pool[bk]["weekly7d"].get("familyTrackedUnits", 0.0)),
+                    }
+                    for bk in ("gemini", "claudeGpt")
+                }
+                ls_res = apply_ls_snapshot_to_sub(sub, data["lsSnapshot"], True, tracked, now_ts=cur_now)
+                self._set_setting("subscription", sub)
+                self._log_audit("admin", "calibrate_ls", ls_res)
+                self._conn.commit()
+                return sub
+
+            if isinstance(data.get("seedBaselineSplit"), dict):
+                sp = data["seedBaselineSplit"]
+                bkey = "claudeGpt" if sp.get("bucket") == "claudeGpt" else "gemini"
+                wkey = "5h" if sp.get("window") == "5h" else "7d"
+                b_sub = sub.setdefault(bkey, {})
+                rem_val = (
+                    (b_sub.get("live5hRemainingPct") if b_sub.get("live5hRemainingPct") is not None else b_sub.get("lastRealRemaining5h"))
+                    if wkey == "5h"
+                    else (b_sub.get("live7dRemainingPct") if b_sub.get("live7dRemainingPct") is not None else b_sub.get("lastRealRemaining7d"))
+                )
+                if sp.get("initialUsedPct") is not None:
+                    initial_used_pct = float(sp["initialUsedPct"])
+                else:
+                    initial_used_pct = max(0.0, round(100.0 - float(rem_val if rem_val is not None else 100.0), 4))
+                account_shares: dict[str, float] = {}
+                if isinstance(sp.get("accountShares"), dict):
+                    account_shares = {str(k): float(v) for k, v in sp["accountShares"].items()}
+                else:
+                    ids = [str(x) for x in (sp.get("accountIds") or []) if x]
+                    if not ids:
+                        rows_acc = self._conn.execute("SELECT id FROM accounts WHERE enabled = 1").fetchall()
+                        ids = [str(r["id"]) for r in rows_acc]
+                    if ids:
+                        w = 1.0 / len(ids)
+                        account_shares = {aid: w for aid in ids}
+                split_key = "baselineSplit5h" if wkey == "5h" else "baselineSplit7d"
+                anchor_ts = float(sp["anchorTs"]) if sp.get("anchorTs") is not None else cur_now
+                b_sub[split_key] = {
+                    "anchorTs": anchor_ts,
+                    "anchorIso": sp.get("anchorIso") or utc_iso(anchor_ts),
+                    "cycleStartIso": sp.get("cycleStartIso") or b_sub.get("session5hStart" if wkey == "5h" else "weekly7dStart"),
+                    "cycleEndIso": sp.get("cycleEndIso")
+                    or (
+                        (b_sub.get("session5hEnd") or b_sub.get("live5hResetIso"))
+                        if wkey == "5h"
+                        else (b_sub.get("weekly7dEnd") or b_sub.get("live7dResetIso"))
+                    ),
+                    "initialUsedPct": initial_used_pct,
+                    "accountShares": account_shares,
+                }
+                self._set_setting("subscription", sub)
+                self._log_audit(
+                    "admin",
+                    "seed_baseline_split",
+                    {
+                        "bucket": bkey,
+                        "window": wkey,
+                        "initialUsedPct": initial_used_pct,
+                        "accountShares": account_shares,
+                    },
+                )
                 self._conn.commit()
                 return sub
 
@@ -943,9 +1450,9 @@ class QuotaDatabase:
                     "observed7dUnits": fam7_tracked,
                 }
 
-                if sub.get("autoCalibrateOnExhausted", True):
+                if sub.get("autoCalibrateOnExhausted", True) and details.get("lsConfirmed"):
                     auto_res = None
-                    if fam5_tracked >= 0.20 * lim5:
+                    if fam5_tracked >= 0.65 * lim5:
                         auto_res = apply_smart_calibration(
                             b_sub,
                             "5h",
@@ -955,7 +1462,7 @@ class QuotaDatabase:
                             now_ts,
                             source="auto_exhausted",
                         )
-                    elif fam7_tracked >= 0.20 * lim7:
+                    elif fam7_tracked >= 0.65 * lim7:
                         auto_res = apply_smart_calibration(
                             b_sub,
                             "7d",

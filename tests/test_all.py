@@ -64,8 +64,8 @@ class TestQuotaCore(unittest.TestCase):
 
     def test_ultra_5x_50_percent_and_enforcement_modes(self) -> None:
         ultra = SUBSCRIPTION_PRESETS["ultra_5x"]
-        self.assertEqual(ultra["limit5h"], 47.6)
-        self.assertEqual(ultra["limit7d"], 247.1)
+        self.assertEqual(ultra["limit5h"], 96.0)
+        self.assertEqual(ultra["limit7d"], 320.0)
 
         base_status = {
             "id": "member1",
@@ -186,7 +186,7 @@ class TestQuotaCore(unittest.TestCase):
 
 class TestServerAndHooksAndMcp(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.data_dir = Path(self.tmp.name) / "server_data"
         self.srv = create_server("127.0.0.1", 0, self.data_dir)
         self.port = self.srv.server_address[1]
@@ -232,7 +232,7 @@ class TestServerAndHooksAndMcp(unittest.TestCase):
         self.assertEqual(created["account"]["gemini5hPct"], 50.0)
         self.assertEqual(created["account"]["enforcementMode"], "hard_block")
 
-        # Ingest 24.0 units for Brother (> 50% of 47.6 = 23.8 units!)
+        # Ingest 50.0 units for Brother (> 50% of 96.0 = 48.0 units!)
         now_ts = time.time()
         ev = {
             "event_id": "ev_bro_1",
@@ -243,13 +243,13 @@ class TestServerAndHooksAndMcp(unittest.TestCase):
             "bucket": "gemini",
             "input_tokens": 1000000,
             "cache_read_tokens": 0,
-            "output_tokens": 2200000,
-            "quota_units": 24.0,
+            "output_tokens": 4800000,
+            "quota_units": 50.0,
         }
         c, chk = _http(
             "POST",
             f"{self.base}/api/v1/client/check",
-            {"events": [ev], "modelName": "gemini-4-neon", "hostname": "PC-BRO"},
+            {"events": [ev], "modelName": "gemini-4-neon", "hostname": "PC-BRO", "deviceId": "dev_bro_1"},
             headers={"X-Account-Token": bro_tok},
         )
         self.assertEqual(c, 200)
@@ -259,10 +259,10 @@ class TestServerAndHooksAndMcp(unittest.TestCase):
         c, chk2 = _http(
             "POST",
             f"{self.base}/api/v1/client/check",
-            {"events": [ev], "modelName": "gemini-4-neon"},
+            {"events": [ev], "modelName": "gemini-4-neon", "deviceId": "dev_bro_1"},
             headers={"X-Account-Token": bro_tok},
         )
-        self.assertEqual(chk2["account"]["gemini"]["session5h"]["usedUnits"], 24.0)
+        self.assertEqual(chk2["account"]["gemini"]["session5h"]["usedUnits"], 50.0)
 
         # Admin account has its own independent 0% counter!
         c, adm_chk = _http(
@@ -274,10 +274,10 @@ class TestServerAndHooksAndMcp(unittest.TestCase):
         self.assertEqual(c, 200)
         self.assertEqual(adm_chk["decision"]["action"], "allow")
         self.assertEqual(adm_chk["account"]["gemini"]["session5h"]["usedUnits"], 0.0)
-        # Combined family usage is 24.0 units
-        self.assertEqual(adm_chk["account"]["gemini"]["session5h"]["familyUsedUnits"], 24.0)
+        # Combined family usage is 50.0 units
+        self.assertEqual(adm_chk["account"]["gemini"]["session5h"]["familyUsedUnits"], 50.0)
 
-        # Calibrate: real remaining 5h = 60% (so 40% used = 24.0 units -> real limit5h = 60.0)
+        # Calibrate: real remaining 5h = 60% (so 40% used = 50.0 units -> real limit5h = 125.0)
         c, cal = _http(
             "POST",
             f"{self.base}/api/v1/admin/calibrate",
@@ -285,13 +285,13 @@ class TestServerAndHooksAndMcp(unittest.TestCase):
             headers={"X-Admin-Token": self.admin_token},
         )
         self.assertEqual(c, 200)
-        self.assertEqual(cal["subscription"]["gemini"]["limit5h"], 60.0)
+        self.assertEqual(cal["subscription"]["gemini"]["limit5h"], 125.0)
 
-        # Now Brother's 50% share is 30.0 units, so 24.0 units = 80% -> warn, not block!
+        # Now Brother's 50% share is 62.5 units, so 50.0 units = 80% -> warn, not block!
         c, chk3 = _http(
             "POST",
             f"{self.base}/api/v1/client/check",
-            {"events": [], "modelName": "gemini-4-neon"},
+            {"events": [], "modelName": "gemini-4-neon", "deviceId": "dev_bro_1"},
             headers={"X-Account-Token": bro_tok},
         )
         self.assertEqual(chk3["decision"]["action"], "warn")
@@ -353,6 +353,9 @@ class TestServerAndHooksAndMcp(unittest.TestCase):
         env = dict(os.environ)
         env["PLUGIN_ROOT"] = str(PLUGIN_ROOT)
         env["PLUGIN_DATA"] = str(pdata)
+        env.pop("ANTIGRAVITY_LS_ADDRESS", None)
+        env.pop("ANTIGRAVITY_CSRF_TOKEN", None)
+        env["FQG_DISABLE_LS"] = "1"
 
         # 1. PreInvocation -> block
         p = subprocess.run(
@@ -436,9 +439,9 @@ class TestServerAndHooksAndMcp(unittest.TestCase):
             headers={"X-Account-Token": tok},
         )
         _, ov0 = _http("GET", f"{self.base}/api/v1/admin/overview", headers={"X-Admin-Token": self.admin_token})
-        self.assertEqual(ov0["overview"]["subscription"]["gemini"]["limit5h"], 47.6)
+        self.assertEqual(ov0["overview"]["subscription"]["gemini"]["limit5h"], 96.0)
 
-        # Ingest 40.0 units (>= 20% of 47.6 and within 20%..300%) and report quota_exhausted -> auto-calibrates!
+        # Ingest 70.0 units (>= 65% of 96.0) and report LS-confirmed quota_exhausted -> auto-calibrates!
         _http(
             "POST",
             f"{self.base}/api/v1/client/check",
@@ -453,8 +456,8 @@ class TestServerAndHooksAndMcp(unittest.TestCase):
                         "bucket": "gemini",
                         "input_tokens": 1000000,
                         "cache_read_tokens": 0,
-                        "output_tokens": 3800000,
-                        "quota_units": 40.0,
+                        "output_tokens": 6800000,
+                        "quota_units": 70.0,
                     }
                 ],
                 "modelName": "gemini-4-neon",
@@ -464,11 +467,11 @@ class TestServerAndHooksAndMcp(unittest.TestCase):
         _http(
             "POST",
             f"{self.base}/api/v1/client/report-event",
-            {"eventType": "quota_exhausted", "details": {"bucket": "gemini", "rawModel": "gemini-4-neon"}},
+            {"eventType": "quota_exhausted", "details": {"bucket": "gemini", "rawModel": "gemini-4-neon", "lsConfirmed": True}},
             headers={"X-Account-Token": tok},
         )
         _, ov1 = _http("GET", f"{self.base}/api/v1/admin/overview", headers={"X-Admin-Token": self.admin_token})
-        self.assertAlmostEqual(ov1["overview"]["subscription"]["gemini"]["limit5h"], 40.04, delta=0.1)
+        self.assertAlmostEqual(ov1["overview"]["subscription"]["gemini"]["limit5h"], 70.0, delta=0.2)
         self.assertGreater(ov1["overview"]["familyPool"]["gemini"]["session5h"]["confidence"], 80)
 
         # Test calibrate_quota MCP tool with stored adminToken (no token leaked in text!)
@@ -481,6 +484,9 @@ class TestServerAndHooksAndMcp(unittest.TestCase):
         env = dict(os.environ)
         env["PLUGIN_ROOT"] = str(PLUGIN_ROOT)
         env["PLUGIN_DATA"] = str(pdata)
+        env.pop("ANTIGRAVITY_LS_ADDRESS", None)
+        env.pop("ANTIGRAVITY_CSRF_TOKEN", None)
+        env["FQG_DISABLE_LS"] = "1"
         req_line = json.dumps(
             {
                 "jsonrpc": "2.0",
@@ -501,6 +507,557 @@ class TestServerAndHooksAndMcp(unittest.TestCase):
         res = json.loads(pmcp.stdout.strip())
         self.assertTrue(res["result"]["structuredContent"]["ok"])
         self.assertNotIn(self.admin_token, res["result"]["content"][0]["text"])
+
+    def test_v2_multidevice_dedup_and_non_destructive_reset(self) -> None:
+        # 1. Offset-invariant event_id across CRLF / prepended lines
+        with tempfile.TemporaryDirectory() as td:
+            bdir = Path(td) / "brain"
+            tpath = bdir / "conv-md" / ".system_generated" / "logs" / "transcript.jsonl"
+            tpath.parent.mkdir(parents=True)
+            row = {
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "step_index": 7,
+                "created_at": utc_iso(time.time() - 60),
+                "model": "gemini-4-neon-medium",
+                "input_tokens": 20000,
+                "cache_read_tokens": 10000,
+                "output_tokens": 500,
+            }
+            tpath.write_text(json.dumps(row) + "\n", encoding="utf-8")
+            ev1, _ = scan_transcripts_incremental({}, [bdir])
+            self.assertEqual(len(ev1), 1)
+            tpath.write_bytes((json.dumps({"type": "USER_INPUT", "text": "hi"}) + "\r\n" + json.dumps(row) + "\r\n").encode("utf-8"))
+            ev2, _ = scan_transcripts_incremental({}, [bdir])
+            self.assertEqual(len(ev2), 1)
+            self.assertEqual(ev1[0]["event_id"], ev2[0]["event_id"])
+
+        # 2. Multi-device sync on single accountToken
+        _, created = _http(
+            "POST",
+            f"{self.base}/api/v1/admin/accounts",
+            {"displayName": "MultiPC", "gemini5hPct": 50.0, "gemini7dPct": 50.0},
+            headers={"X-Admin-Token": self.admin_token},
+        )
+        acc_id = created["account"]["id"]
+        tok = created["accountToken"]
+        now_ts = time.time()
+
+        for idx, (did, host, units) in enumerate([("dev_1", "PC-1", 12.0), ("dev_2", "PC-2", 18.0), ("dev_3", "LAPTOP-3", 6.0)]):
+            c, r = _http(
+                "POST",
+                f"{self.base}/api/v1/client/check",
+                {
+                    "deviceId": did,
+                    "deviceName": host,
+                    "hostname": host,
+                    "modelName": "gemini-4-neon",
+                    "events": [
+                        {
+                            "event_id": f"md_ev_{idx}",
+                            "conv_id": f"c_{idx}",
+                            "ts": now_ts - 30 + idx,
+                            "raw_model": "gemini-4-neon",
+                            "model_label": "Gemini 4 Neon",
+                            "bucket": "gemini",
+                            "input_tokens": 500000,
+                            "cache_read_tokens": 0,
+                            "output_tokens": 500000,
+                            "quota_units": units,
+                        }
+                    ],
+                },
+                headers={"X-Account-Token": tok},
+            )
+            self.assertEqual(c, 200)
+            self.assertEqual(r["decision"]["action"], "allow")
+
+        _, ov = _http("GET", f"{self.base}/api/v1/admin/overview", headers={"X-Admin-Token": self.admin_token})
+        acc_ov = next(a for a in ov["overview"]["accounts"] if a["id"] == acc_id)
+        self.assertEqual(acc_ov["deviceCount"], 3)
+        self.assertEqual(acc_ov["gemini"]["session5h"]["usedUnits"], 36.0)
+        self.assertAlmostEqual(acc_ov["gemini"]["session5h"]["planPct"], 37.5, delta=0.2)
+        self.assertAlmostEqual(acc_ov["gemini"]["weekly7d"]["planPct"], 11.3, delta=0.2)
+        by_dev_id = {d["deviceId"]: d for d in acc_ov["devices"]}
+        self.assertEqual(by_dev_id["dev_2"]["gemini5h"]["units"], 18.0)
+
+        # Disable dev_2 -> blocks dev_2, dev_1 still allowed
+        c, _ = _http(
+            "PATCH",
+            f"{self.base}/api/v1/admin/accounts/{acc_id}/devices/dev_2",
+            {"enabled": False},
+            headers={"X-Admin-Token": self.admin_token},
+        )
+        self.assertEqual(c, 200)
+        _, chk_d2 = _http(
+            "POST",
+            f"{self.base}/api/v1/client/check",
+            {"deviceId": "dev_2", "hostname": "PC-2", "modelName": "gemini-4-neon"},
+            headers={"X-Account-Token": tok},
+        )
+        self.assertEqual(chk_d2["decision"]["action"], "block")
+        self.assertEqual(chk_d2["decision"]["thresholdBucket"], "device_disabled")
+        _, chk_d1 = _http(
+            "POST",
+            f"{self.base}/api/v1/client/check",
+            {"deviceId": "dev_1", "hostname": "PC-1", "modelName": "gemini-4-neon"},
+            headers={"X-Account-Token": tok},
+        )
+        self.assertEqual(chk_d1["decision"]["action"], "allow")
+
+        # Non-destructive reset-usage: account becomes 0, familyPool keeps 36.0!
+        c, rst = _http(
+            "POST",
+            f"{self.base}/api/v1/admin/accounts/{acc_id}/reset-usage",
+            {"bucket": "both"},
+            headers={"X-Admin-Token": self.admin_token},
+        )
+        self.assertEqual(c, 200)
+        self.assertEqual(rst["account"]["gemini"]["session5h"]["usedUnits"], 0.0)
+        self.assertEqual(rst["overview"]["familyPool"]["gemini"]["session5h"]["familyUsedUnits"], 36.0)
+
+    def test_v2_ls_auto_calibration_and_500pct_protection(self) -> None:
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import threading
+
+        now_ts = time.time()
+        reset_iso = utc_iso(now_ts + 4 * 3600)
+        ls_state = {"rem": 0.90}
+
+        class MockLSHandler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or "0")
+                _ = self.rfile.read(length) if length else b""
+                payload = {
+                    "userStatus": {
+                        "email": "owner@gmail.com",
+                        "userTier": {"id": "g1-ultra-lite-tier", "name": "Google AI Ultra"},
+                        "cascadeModelConfigData": {
+                            "clientModelConfigs": [
+                                {
+                                    "label": "Gemini 4 Neon (Medium)",
+                                    "quotaInfo": {"remainingFraction": ls_state["rem"], "resetTime": reset_iso},
+                                }
+                            ]
+                        },
+                    }
+                }
+                raw = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+
+        ls_srv = HTTPServer(("127.0.0.1", 0), MockLSHandler)
+        ls_port = ls_srv.server_address[1]
+        ls_thread = threading.Thread(target=ls_srv.serve_forever, daemon=True)
+        ls_thread.start()
+        try:
+            _, created = _http(
+                "POST",
+                f"{self.base}/api/v1/admin/accounts",
+                {"displayName": "MemberLS", "gemini5hPct": 50.0},
+                headers={"X-Admin-Token": self.admin_token},
+            )
+            mem_tok = created["accountToken"]
+
+            pdata = Path(self.tmp.name) / "pdata_ls"
+            pdata.mkdir(parents=True)
+            (pdata / "client-config.json").write_text(
+                json.dumps({"serverUrl": self.base, "accountToken": self.admin_acct_token, "offlineBehavior": "use_cache"}),
+                encoding="utf-8",
+            )
+            env = dict(os.environ)
+            env["HOME"] = str(self.tmp.name)
+            env["USERPROFILE"] = str(self.tmp.name)
+            env["PLUGIN_ROOT"] = str(PLUGIN_ROOT)
+            env["PLUGIN_DATA"] = str(pdata)
+            env["ANTIGRAVITY_LS_ADDRESS"] = f"127.0.0.1:{ls_port}"
+            env["ANTIGRAVITY_CSRF_TOKEN"] = "mock-csrf"
+            env["FQG_DISABLE_WEEKLY_CLI"] = "1"
+
+            p_hook = subprocess.run(
+                [sys.executable, str(PLUGIN_ROOT / "hooks" / "quota_hook.py"), "post_invocation"],
+                input=json.dumps({"conversationId": "conv-ls", "modelName": "gemini-4-neon"}),
+                text=True,
+                capture_output=True,
+                env=env,
+                encoding="utf-8",
+            )
+            self.assertEqual(p_hook.returncode, 0)
+
+            # 2. Delta calibration first: +5.0 units and LS remainingFraction drops 0.90 -> 0.85 (5% delta => implied 100.0)
+            _http(
+                "POST",
+                f"{self.base}/api/v1/client/check",
+                {
+                    "deviceId": "dev_adm_ls",
+                    "events": [
+                        {
+                            "event_id": "ev_ls_delta",
+                            "conv_id": "c_d",
+                            "ts": now_ts - 2,
+                            "raw_model": "gemini-4-neon",
+                            "model_label": "Gemini 4 Neon",
+                            "bucket": "gemini",
+                            "input_tokens": 500000,
+                            "cache_read_tokens": 0,
+                            "output_tokens": 400000,
+                            "quota_units": 5.0,
+                        }
+                    ],
+                    "lsSnapshot": {
+                        "googleEmail": "owner@gmail.com",
+                        "buckets": {"gemini": {"remainingFraction": 0.85, "resetTime": reset_iso}},
+                    },
+                },
+                headers={"X-Account-Token": self.admin_acct_token},
+            )
+            _, ov = _http("GET", f"{self.base}/api/v1/admin/overview", headers={"X-Admin-Token": self.admin_token})
+            self.assertEqual(ov["overview"]["subscription"]["primaryGoogleEmail"], "owner@gmail.com")
+            self.assertEqual(ov["overview"]["subscription"]["gemini"]["limit5h"], 96.0)
+            self.assertAlmostEqual(ov["overview"]["familyPool"]["gemini"]["session5h"]["pctPerUnit"], 1.0, delta=0.1)
+
+            # 3. Member uploads inflated 240.0 units + guest@gmail.com LS (ignored!): LS-anchored protection keeps familyPct=15%
+            c, mem_chk = _http(
+                "POST",
+                f"{self.base}/api/v1/client/check",
+                {
+                    "deviceId": "dev_mem_ls",
+                    "events": [
+                        {
+                            "event_id": "ev_ls_big",
+                            "conv_id": "c_big",
+                            "ts": now_ts - 10,
+                            "raw_model": "gemini-4-neon",
+                            "model_label": "Gemini 4 Neon",
+                            "bucket": "gemini",
+                            "input_tokens": 1000000,
+                            "cache_read_tokens": 0,
+                            "output_tokens": 23800000,
+                            "quota_units": 240.0,
+                        }
+                    ],
+                    "modelName": "gemini-4-neon",
+                    "lsSnapshot": {
+                        "googleEmail": "guest@gmail.com",
+                        "buckets": {"gemini": {"remainingFraction": 0.20, "resetTime": reset_iso}},
+                    },
+                },
+                headers={"X-Account-Token": mem_tok},
+            )
+            self.assertEqual(c, 200)
+            g5 = mem_chk["account"]["gemini"]["session5h"]
+            self.assertEqual(g5["quotaSource"], "google_ls")
+            self.assertEqual(g5["familyPct"], 15.0)
+            self.assertAlmostEqual(g5["planPct"], 14.7, delta=0.2)
+            self.assertAlmostEqual(g5["personalPct"], 29.4, delta=0.4)
+        finally:
+            ls_srv.shutdown()
+            ls_srv.server_close()
+
+    def test_agy_usage_parser_and_nested_weekly_ls(self) -> None:
+        from plugin.shared.client_sync import parse_agy_usage_output
+
+        raw_agy = json.dumps({
+            "conversation_id": "",
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {
+                                    "id": "gemini-weekly",
+                                    "name": "Weekly Limit Remaining",
+                                    "window": "weekly",
+                                    "remaining_fraction": 0.37782878,
+                                    "reset_time": "2026-12-18T08:03:09Z",
+                                },
+                                {
+                                    "id": "gemini-5h",
+                                    "name": "Five Hour Limit Remaining",
+                                    "window": "5h",
+                                    "remaining_fraction": 0.79291767,
+                                    "reset_time": "2026-12-17T00:45:27Z",
+                                },
+                            ],
+                        },
+                        {
+                            "name": "Claude and GPT models",
+                            "buckets": [
+                                {
+                                    "id": "3p-weekly",
+                                    "name": "Weekly Limit Remaining",
+                                    "window": "weekly",
+                                    "remaining_fraction": 1,
+                                    "reset_time": "1970-01-01T00:00:00Z",
+                                },
+                                {
+                                    "id": "3p-5h",
+                                    "name": "Five Hour Limit Remaining",
+                                    "window": "5h",
+                                    "remaining_fraction": 1,
+                                    "reset_time": "1970-01-01T00:00:00Z",
+                                },
+                            ],
+                        },
+                    ]
+                },
+            },
+        })
+        parsed = parse_agy_usage_output(raw_agy)
+        self.assertIsNotNone(parsed)
+        self.assertAlmostEqual(parsed["gemini"]["7d"]["remainingFraction"], 0.37782878, places=6)
+        self.assertEqual(parsed["gemini"]["7d"]["resetTime"], "2026-12-18T08:03:09Z")
+        self.assertEqual(parsed["claudeGpt"]["7d"]["resetTime"], "1970-01-01T00:00:00Z")
+
+        # Test HTTP /api/v1/admin/calibrate with nested 4-window snapshot + idle_100
+        now_ts = time.time()
+        reset_5h = utc_iso(now_ts + 3 * 3600)
+        reset_7d = utc_iso(now_ts + 36 * 3600)
+        c, cal = _http(
+            "POST",
+            f"{self.base}/api/v1/admin/calibrate",
+            {
+                "lsSnapshot": {
+                    "googleEmail": "owner@gmail.com",
+                    "buckets": {
+                        "gemini": {
+                            "5h": {"remainingFraction": 0.79, "resetTime": reset_5h},
+                            "7d": {"remainingFraction": 0.37782878, "resetTime": reset_7d},
+                        },
+                        "claudeGpt": {
+                            "5h": {"remainingFraction": 1.0, "resetTime": "1970-01-01T00:00:00Z"},
+                            "7d": {"remainingFraction": 1.0, "resetTime": "1970-01-01T00:00:00Z"},
+                        },
+                    },
+                }
+            },
+            headers={"X-Admin-Token": self.admin_token},
+        )
+        self.assertEqual(c, 200)
+        _, ov = _http("GET", f"{self.base}/api/v1/admin/overview", headers={"X-Admin-Token": self.admin_token})
+        g7 = ov["overview"]["familyPool"]["gemini"]["weekly7d"]
+        c7 = ov["overview"]["familyPool"]["claudeGpt"]["weekly7d"]
+        self.assertEqual(g7["quotaSource"], "google_ls")
+        self.assertEqual(g7["familyRemainingPct"], 37.8)
+        self.assertAlmostEqual(g7["resetInSec"], 36 * 3600, delta=10)
+        self.assertEqual(c7["quotaSource"], "google_ls")
+        self.assertEqual(c7["familyRemainingPct"], 100.0)
+        self.assertEqual(c7["resetInSec"], 0)
+
+    def test_weekly_baseline_50_50_split_and_auto_reset(self) -> None:
+        # 1. Two 50% accounts: Admin + Friend
+        c, fr = _http(
+            "POST",
+            f"{self.base}/api/v1/admin/accounts",
+            {"displayName": "Friend", "gemini5hPct": 50.0, "gemini7dPct": 50.0},
+            headers={"X-Admin-Token": self.admin_token},
+        )
+        self.assertEqual(c, 201)
+        fr_id = fr["account"]["id"]
+
+        now_ts = time.time()
+        reset_5h = utc_iso(now_ts + 3 * 3600)
+        reset_7d = utc_iso(now_ts + 36 * 3600)
+
+        # 2. Live 7d remaining = 36.0% (64.0% used)
+        c, _ = _http(
+            "POST",
+            f"{self.base}/api/v1/admin/calibrate",
+            {
+                "lsSnapshot": {
+                    "googleEmail": "owner@gmail.com",
+                    "buckets": {
+                        "gemini": {
+                            "5h": {"remainingFraction": 0.80, "resetTime": reset_5h},
+                            "7d": {"remainingFraction": 0.36, "resetTime": reset_7d},
+                        }
+                    },
+                }
+            },
+            headers={"X-Admin-Token": self.admin_token},
+        )
+        self.assertEqual(c, 200)
+
+        # 3. Seed 50/50 baseline split for 7d
+        c, _ = _http(
+            "POST",
+            f"{self.base}/api/v1/admin/calibrate",
+            {"seedBaselineSplit": {"bucket": "gemini", "window": "7d", "accountIds": ["admin", fr_id]}},
+            headers={"X-Admin-Token": self.admin_token},
+        )
+        self.assertEqual(c, 200)
+
+        _, ov1 = _http("GET", f"{self.base}/api/v1/admin/overview", headers={"X-Admin-Token": self.admin_token})
+        adm1 = next(a for a in ov1["overview"]["accounts"] if a["id"] == "admin")
+        fr1 = next(a for a in ov1["overview"]["accounts"] if a["id"] == fr_id)
+        self.assertAlmostEqual(adm1["gemini"]["weekly7d"]["planPct"], 32.0, delta=0.1)
+        self.assertAlmostEqual(adm1["gemini"]["weekly7d"]["personalPct"], 64.0, delta=0.1)
+        self.assertAlmostEqual(fr1["gemini"]["weekly7d"]["planPct"], 32.0, delta=0.1)
+        self.assertAlmostEqual(fr1["gemini"]["weekly7d"]["personalPct"], 64.0, delta=0.1)
+
+        # 4. Post-anchor usage by Admin (+3.2u / 320u = +1.0% of plan) with LS dropping 36.0% -> 35.0%
+        time.sleep(0.1)
+        ev_ts = time.time()
+        time.sleep(0.05)
+        c, _ = _http(
+            "POST",
+            f"{self.base}/api/v1/client/check",
+            {
+                "deviceId": "dev_adm_w7",
+                "events": [
+                    {
+                        "event_id": "ev_w7_post_1",
+                        "conv_id": "c_w7",
+                        "ts": ev_ts,
+                        "raw_model": "gemini-4-neon",
+                        "model_label": "Gemini 4 Neon",
+                        "bucket": "gemini",
+                        "input_tokens": 0,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 320000,
+                        "quota_units": 3.2,
+                    }
+                ],
+                "lsSnapshot": {
+                    "googleEmail": "owner@gmail.com",
+                    "buckets": {
+                        "gemini": {
+                            "5h": {"remainingFraction": 0.78, "resetTime": reset_5h},
+                            "7d": {"remainingFraction": 0.35, "resetTime": reset_7d},
+                        }
+                    },
+                },
+            },
+            headers={"X-Account-Token": self.admin_acct_token},
+        )
+        self.assertEqual(c, 200)
+        _, ov2 = _http("GET", f"{self.base}/api/v1/admin/overview", headers={"X-Admin-Token": self.admin_token})
+        adm2 = next(a for a in ov2["overview"]["accounts"] if a["id"] == "admin")
+        fr2 = next(a for a in ov2["overview"]["accounts"] if a["id"] == fr_id)
+        self.assertAlmostEqual(adm2["gemini"]["weekly7d"]["planPct"], 33.0, delta=0.2)
+        self.assertAlmostEqual(fr2["gemini"]["weekly7d"]["planPct"], 32.0, delta=0.1)
+
+        # 5. Next weekly cycle starts (new resetTime, remainingFraction = 1.0) -> auto-resets both to 0.0%
+        next_reset_7d = utc_iso(now_ts + 7 * 86400)
+        c, _ = _http(
+            "POST",
+            f"{self.base}/api/v1/admin/calibrate",
+            {
+                "lsSnapshot": {
+                    "googleEmail": "owner@gmail.com",
+                    "buckets": {
+                        "gemini": {
+                            "5h": {"remainingFraction": 1.0, "resetTime": "1970-01-01T00:00:00Z"},
+                            "7d": {"remainingFraction": 1.0, "resetTime": next_reset_7d},
+                        }
+                    },
+                }
+            },
+            headers={"X-Admin-Token": self.admin_token},
+        )
+        self.assertEqual(c, 200)
+        _, ov3 = _http("GET", f"{self.base}/api/v1/admin/overview", headers={"X-Admin-Token": self.admin_token})
+        adm3 = next(a for a in ov3["overview"]["accounts"] if a["id"] == "admin")
+        fr3 = next(a for a in ov3["overview"]["accounts"] if a["id"] == fr_id)
+        self.assertEqual(adm3["gemini"]["weekly7d"]["planPct"], 0.0)
+        self.assertEqual(adm3["gemini"]["weekly7d"]["personalPct"], 0.0)
+        self.assertEqual(fr3["gemini"]["weekly7d"]["planPct"], 0.0)
+        self.assertEqual(fr3["gemini"]["weekly7d"]["personalPct"], 0.0)
+
+    def test_local_pre_task_token_estimator(self) -> None:
+        from shared.quota_core import estimate_task_cost
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            tpath = Path(td) / "transcript.jsonl"
+            tpath.write_text(
+                json.dumps({
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "model": "gemini-4-neon-high",
+                    "input_tokens": 5000,
+                    "cache_read_tokens": 120000,
+                    "output_tokens": 1500,
+                }) + "\n",
+                encoding="utf-8",
+            )
+            est = estimate_task_cost(
+                "gemini-4-neon-high",
+                user_prompt="Сделай рефакторинг и прогони все тесты",
+                transcript_path=tpath,
+                pct_per_unit_5h=1.2,
+                pct_per_unit_7d=0.4,
+            )
+            self.assertEqual(est["bucket"], "gemini")
+            self.assertEqual(est["complexity"], "high")
+            self.assertGreaterEqual(est["contextTokens"], 126500)
+            self.assertGreater(est["estUncachedTokens"], 15000)
+            self.assertGreater(est["estPlanPct5h"], 0.0)
+            self.assertGreater(est["estPlanPct7d"], 0.0)
+
+            # Test pre-flight block when projected task % exceeds remaining Google pool
+            c, cr = _http(
+                "POST",
+                f"{self.base}/api/v1/admin/accounts",
+                {"displayName": "PreflightUser", "enforcementMode": "hard_block"},
+                headers={"X-Admin-Token": self.admin_token},
+            )
+            self.assertEqual(c, 201)
+            tok = cr["accountToken"]
+            now_ts = time.time()
+            _http(
+                "POST",
+                f"{self.base}/api/v1/admin/calibrate",
+                {
+                    "lsSnapshot": {
+                        "googleEmail": "owner@gmail.com",
+                        "buckets": {
+                            "gemini": {
+                                "5h": {"remainingFraction": 0.001, "resetTime": utc_iso(now_ts + 3600)},
+                                "7d": {"remainingFraction": 0.50, "resetTime": utc_iso(now_ts + 86400)},
+                            }
+                        },
+                    }
+                },
+                headers={"X-Admin-Token": self.admin_token},
+            )
+            pdata = Path(td) / "pdata"
+            pdata.mkdir(parents=True)
+            (pdata / "client-config.json").write_text(
+                json.dumps({"serverUrl": self.base, "accountToken": tok, "offlineBehavior": "use_cache"}),
+                encoding="utf-8",
+            )
+            env = dict(os.environ)
+            env["HOME"] = td
+            env["USERPROFILE"] = td
+            env["PLUGIN_ROOT"] = str(PLUGIN_ROOT)
+            env["PLUGIN_DATA"] = str(pdata)
+            env["FQG_DISABLE_LS"] = "1"
+            p = subprocess.run(
+                [sys.executable, str(PLUGIN_ROOT / "hooks" / "quota_hook.py"), "pre_invocation"],
+                input=json.dumps({
+                    "conversationId": "conv-pf",
+                    "modelName": "gemini-4-neon-high",
+                    "lastUserInput": "Сделай рефакторинг и деплой всех модулей",
+                    "transcriptPath": str(tpath),
+                }),
+                text=True,
+                capture_output=True,
+                env=env,
+                encoding="utf-8",
+            )
+            self.assertEqual(p.returncode, 0)
+            out = json.loads(p.stdout)
+            self.assertEqual(out.get("terminationBehavior"), "terminate")
+            self.assertTrue((pdata / "last-task-estimate.json").is_file())
 
 
 if __name__ == "__main__":
