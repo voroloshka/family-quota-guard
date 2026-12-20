@@ -315,6 +315,88 @@ def http_req_failover(
     return last_code, last_resp, last_url
 
 
+def _format_reset_ru(reset_iso: str) -> str:
+    if not reset_iso:
+        return ""
+    try:
+        from datetime import datetime, timezone
+
+        target = datetime.fromisoformat(reset_iso.replace("Z", "+00:00"))
+        rem_sec = max(0, int((target - datetime.now(timezone.utc)).total_seconds()))
+        days, rem = divmod(rem_sec, 86400)
+        hours, rem = divmod(rem, 3600)
+        mins = rem // 60
+        if days > 0:
+            return f"{days}д {hours}ч"
+        if hours > 0:
+            return f"{hours}ч {mins}м"
+        return f"{max(1, mins)}м"
+    except Exception:
+        return ""
+
+
+def _auto_calibrate_on_failover(
+    cfg: dict[str, Any],
+    target_url: str,
+    ls_snapshot: dict[str, Any],
+    timeout: float = 4.0,
+) -> bool:
+    """Push current LS quota snapshot to a newly activated failover server.
+
+    Supports both v3.0.0 servers (lsSnapshot) and legacy v1.0.0 servers (bucket/remainingPct).
+    """
+    admin_tok = ""
+    for ep in get_server_endpoints(cfg):
+        if ep["serverUrl"] == target_url:
+            admin_tok = ep["adminToken"]
+            break
+    if not admin_tok or not target_url or not ls_snapshot:
+        return False
+
+    headers = {"X-Admin-Token": admin_tok}
+    code, resp = http_req(
+        "POST",
+        f"{target_url}/api/v1/admin/calibrate",
+        {"lsSnapshot": ls_snapshot},
+        headers=headers,
+        timeout=timeout,
+    )
+    if code == 200 and resp.get("ok"):
+        sub = ((resp.get("overview") or {}).get("subscription") or resp.get("subscription") or {})
+        if sub.get("lastCalibrationResult"):
+            return True
+
+    # Fallback for older v1.0.0 Worker that ignores lsSnapshot
+    buckets = ls_snapshot.get("buckets") or {}
+    ok_any = False
+    for b_key in ("gemini", "claudeGpt"):
+        b_info = buckets.get(b_key) or {}
+        payload: dict[str, Any] = {"bucket": b_key}
+        w5 = b_info.get("5h") or b_info
+        if w5.get("remainingFraction") is not None:
+            payload["remaining5hPct"] = round(float(w5["remainingFraction"]) * 100.0, 1)
+            r5 = _format_reset_ru(str(w5.get("resetTime") or ""))
+            if r5:
+                payload["reset5hText"] = r5
+        w7 = b_info.get("7d") or {}
+        if w7.get("remainingFraction") is not None:
+            payload["remaining7dPct"] = round(float(w7["remainingFraction"]) * 100.0, 1)
+            r7 = _format_reset_ru(str(w7.get("resetTime") or ""))
+            if r7:
+                payload["reset7dText"] = r7
+        if len(payload) > 1:
+            c2, r2 = http_req(
+                "POST",
+                f"{target_url}/api/v1/admin/calibrate",
+                payload,
+                headers=headers,
+                timeout=timeout,
+            )
+            if c2 == 200 and r2.get("ok"):
+                ok_any = True
+    return ok_any
+
+
 def _save_ls_endpoint(data_dir: Path, addr: str, tok: str) -> None:
     atomic_write_json(
         data_dir / "ls-endpoint.json",
@@ -854,6 +936,23 @@ def sync_with_server(
                     atomic_write_json(pending_path, remaining)
 
         if online and isinstance(account_data, dict):
+            active_state_path = data_dir / "active-server.json"
+            prev_state = load_json(active_state_path, {})
+            prev_url = str(prev_state.get("serverUrl") or "") if isinstance(prev_state, dict) else ""
+            if active_server_url and active_server_url != prev_url:
+                auto_cal_ok = False
+                if prev_url and ls_snapshot:
+                    auto_cal_ok = _auto_calibrate_on_failover(cfg, active_server_url, ls_snapshot, timeout=4.0)
+                atomic_write_json(
+                    active_state_path,
+                    {
+                        "serverUrl": active_server_url,
+                        "previousServerUrl": prev_url,
+                        "switchedAt": time.time(),
+                        "switchedAtIso": utc_iso(),
+                        "autoCalibrated": auto_cal_ok,
+                    },
+                )
             atomic_write_json(
                 cache_path,
                 {
