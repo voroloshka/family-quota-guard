@@ -300,6 +300,16 @@ function renderAdminTab() {
             </select>
           </div>
         </div>
+        <div class="mb8" style="padding:8px;border:1px solid var(--border);border-radius:8px;">
+          <div class="sub mb8"><strong>Потрачено вручную (% от общей подписки)</strong> · пусто = авто</div>
+          <div class="grid-2 mb8">
+            <div><label>Потрачено G 5ч (%)</label><input id="edUsedG5" type="number" min="0" max="100" step="0.1" value="${editing.gemini?.session5h?.planPct ?? 0}" /></div>
+            <div><label>Потрачено G 7д (%)</label><input id="edUsedG7" type="number" min="0" max="100" step="0.1" value="${editing.gemini?.weekly7d?.planPct ?? 0}" /></div>
+            <div><label>Потрачено C 5ч (%)</label><input id="edUsedC5" type="number" min="0" max="100" step="0.1" value="${editing.claudeGpt?.session5h?.planPct ?? 0}" /></div>
+            <div><label>Потрачено C 7д (%)</label><input id="edUsedC7" type="number" min="0" max="100" step="0.1" value="${editing.claudeGpt?.weekly7d?.planPct ?? 0}" /></div>
+          </div>
+          <button class="btn sm primary" id="edSetUsageBtn">Задать расход</button>
+        </div>
         <div class="row between">
           <div class="row">
             <button class="btn sm" id="edResetBtn">Сбросить счётчик</button>
@@ -599,6 +609,28 @@ function render() {
         enabled: document.getElementById("edEnabled").value === "1",
       });
       if (res.overview) state.adminOverview = res.overview;
+      state.editingId = null;
+      render();
+    };
+  }
+  const edSetUsageBtn = document.getElementById("edSetUsageBtn");
+  if (edSetUsageBtn) {
+    edSetUsageBtn.onclick = async () => {
+      const parseOpt = (id) => {
+        const raw = document.getElementById(id).value.trim();
+        return raw === "" ? null : Number(raw);
+      };
+      const res = await callTool("admin_set_usage", {
+        adminToken: state.adminTokenDraft,
+        accountId: state.editingId,
+        gemini5hPlanPct: parseOpt("edUsedG5"),
+        gemini7dPlanPct: parseOpt("edUsedG7"),
+        claude5hPlanPct: parseOpt("edUsedC5"),
+        claude7dPlanPct: parseOpt("edUsedC7"),
+      });
+      if (res.overview) state.adminOverview = res.overview;
+      if (res.ok) state.okMsg = "Расход пользователя обновлён";
+      else state.errMsg = res.error || "Ошибка изменения расхода";
       state.editingId = null;
       render();
     };

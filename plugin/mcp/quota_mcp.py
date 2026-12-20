@@ -232,6 +232,25 @@ TOOLS_SPEC = [
         "_meta": {"ui": {"visibility": ["app"]}},
     },
     {
+        "name": "admin_set_usage",
+        "title": "Admin Set Usage",
+        "description": "Manually set used quota (% of total plan) for an account across 5h/7d windows.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "adminToken": {"type": "string"},
+                "accountId": {"type": "string"},
+                "gemini5hPlanPct": {"type": ["number", "null"], "minimum": 0, "maximum": 100},
+                "gemini7dPlanPct": {"type": ["number", "null"], "minimum": 0, "maximum": 100},
+                "claude5hPlanPct": {"type": ["number", "null"], "minimum": 0, "maximum": 100},
+                "claude7dPlanPct": {"type": ["number", "null"], "minimum": 0, "maximum": 100},
+            },
+            "required": ["accountId"],
+            "additionalProperties": True,
+        },
+        "_meta": {"ui": {"visibility": ["app", "model"]}},
+    },
+    {
         "name": "admin_update_subscription",
         "title": "Admin Update Subscription",
         "description": "App-only: update subscription plan, defaults, or admin PIN.",
@@ -503,6 +522,17 @@ def handle_message(msg: dict[str, Any]) -> None:
             acc_id = str(args.get("accountId") or "")
             payload = {"bucket": args.get("bucket", "both")}
             code, resp = _admin_req("POST", f"/api/v1/admin/accounts/{acc_id}/reset-usage", args, payload)
+            _reply(req_id, _tool_ok("ok" if code == 200 else "err", {"ok": code == 200, **resp}))
+            return
+
+        if name == "admin_set_usage":
+            acc_id = str(args.get("accountId") or "")
+            payload = {
+                k: args[k]
+                for k in ("gemini5hPlanPct", "gemini7dPlanPct", "claude5hPlanPct", "claude7dPlanPct")
+                if k in args
+            }
+            code, resp = _admin_req("POST", f"/api/v1/admin/accounts/{acc_id}/set-usage", args, payload)
             _reply(req_id, _tool_ok("ok" if code == 200 else "err", {"ok": code == 200, **resp}))
             return
 

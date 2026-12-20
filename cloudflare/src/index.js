@@ -275,7 +275,8 @@ async function computeBucketStats(db, sub, nowSec, accountRow = null) {
       liveResetIso,
       liveUpdatedIso,
       cycleEndIso,
-      baselineSplit = null
+      baselineSplit = null,
+      manualOverride = null
     ) => {
       const cycleIso = startTs !== null ? utcIso(startTs) : null;
       const liveUpdatedTs = liveUpdatedIso ? parseIsoTs(liveUpdatedIso) : 0.0;
@@ -317,6 +318,11 @@ async function computeBucketStats(db, sub, nowSec, accountRow = null) {
       let accUncached = 0;
       let accCache = 0;
       let accCalls = 0;
+      let postManualUnits = 0.0;
+      const manualSetAt =
+        accountRow && manualOverride && typeof manualOverride === "object"
+          ? Number(manualOverride.setAtTs || 0.0)
+          : 0.0;
       const byModel = new Map();
       const byDev = new Map();
 
@@ -340,6 +346,9 @@ async function computeBucketStats(db, sub, nowSec, accountRow = null) {
 
           if (accountRow && r.account_id === accountRow.id && tsVal > accResetTs) {
             accUnits += u;
+            if (manualSetAt > 0.0 && tsVal > manualSetAt) {
+              postManualUnits += u;
+            }
             if (splitActive) {
               if (tsVal <= liveUpdatedTs) confAccUnits += u;
               else unconfAccUnits += u;
@@ -458,6 +467,28 @@ async function computeBucketStats(db, sub, nowSec, accountRow = null) {
         outUsedUnits = round3(accUnits);
       }
 
+      if (
+        accountRow &&
+        manualOverride &&
+        typeof manualOverride === "object" &&
+        manualOverride.planPct !== undefined &&
+        manualOverride.planPct !== null &&
+        accResetTs <= manualSetAt
+      ) {
+        const ovEndIso = String(manualOverride.cycleEndIso || "");
+        const ovActive =
+          !ovEndIso ||
+          (parseIsoTs(ovEndIso) > nowSec && (!cycleEndIso || cycleEndIso === ovEndIso));
+        if (ovActive) {
+          const deltaPct = limitTotal > 0 ? (postManualUnits / limitTotal) * 100.0 : 0.0;
+          const rawManualPct = Math.max(0.0, Number(manualOverride.planPct) + deltaPct);
+          const effSharePct = Math.min(100.0, sharePct + (bonusUnits / Math.max(0.001, limitTotal)) * 100.0);
+          planPct = round1(rawManualPct);
+          personalPct = round1((rawManualPct / Math.max(0.1, effSharePct)) * 100.0);
+          outUsedUnits = round3(limitTotal * (rawManualPct / 100.0));
+        }
+      }
+
       const modelsSorted = Array.from(byModel.values())
         .sort((a, b) => b.units - a.units)
         .slice(0, 8)
@@ -526,6 +557,9 @@ async function computeBucketStats(db, sub, nowSec, accountRow = null) {
       }
     }
 
+    const manual5h = accountRow ? ((bSub.manualAccountOverrides || {})["5h"] || {})[accountRow.id] || null : null;
+    const manual7d = accountRow ? ((bSub.manualAccountOverrides || {})["7d"] || {})[accountRow.id] || null : null;
+
     const d5 = agg(
       s5Start,
       s5Start !== null ? s5Start + WINDOW_5H_SEC : null,
@@ -540,7 +574,8 @@ async function computeBucketStats(db, sub, nowSec, accountRow = null) {
       bSub.live5hResetIso,
       bSub.live5hUpdatedAt,
       bSub.session5hEnd,
-      bSub.baselineSplit5h || null
+      bSub.baselineSplit5h || null,
+      manual5h
     );
     d5.resetInSec = s5Reset;
     d5.active = s5Active;
@@ -561,7 +596,8 @@ async function computeBucketStats(db, sub, nowSec, accountRow = null) {
       bSub.live7dResetIso,
       bSub.live7dUpdatedAt,
       bSub.weekly7dEnd,
-      bSub.baselineSplit7d || null
+      bSub.baselineSplit7d || null,
+      manual7d
     );
     d7.resetInSec = w7Reset;
     d7.active = w7Active;
@@ -1465,10 +1501,72 @@ export default {
                 .bind(nowTs, nowTs, accId)
                 .run();
             }
+            const subReset = (await getSetting(db, "subscription")) || {};
+            const resetBuckets = bucket === "gemini" ? ["gemini"] : bucket === "claudeGpt" ? ["claudeGpt"] : ["gemini", "claudeGpt"];
+            let touchedSub = false;
+            for (const bk of resetBuckets) {
+              const ov = subReset[bk]?.manualAccountOverrides;
+              if (ov && typeof ov === "object") {
+                for (const wk of ["5h", "7d"]) {
+                  if (ov[wk] && accId in ov[wk]) {
+                    delete ov[wk][accId];
+                    touchedSub = true;
+                  }
+                }
+              }
+            }
+            if (touchedSub) await setSetting(db, "subscription", subReset);
             await logAudit(db, accId, "usage_reset", { bucket });
             const fresh = await db.prepare("SELECT * FROM accounts WHERE id = ?").bind(accId).first();
             return jsonResponse(200, {
               ok: true,
+              account: await buildAccountStatus(db, fresh),
+              overview: await buildAdminOverview(db),
+            });
+          }
+
+          if (parts.length === 6 && parts[5] === "set-usage" && method === "POST") {
+            const accId = decodeURIComponent(parts[4]);
+            const row = await db.prepare("SELECT * FROM accounts WHERE id = ?").bind(accId).first();
+            if (!row) return jsonResponse(404, { error: "Account not found" });
+            const body = await readJsonBody(request);
+            const sub = (await getSetting(db, "subscription")) || {};
+            const nowTs = Date.now() / 1000.0;
+            const fields = [
+              ["gemini5hPlanPct", "gemini", "5h", "session5hEnd"],
+              ["gemini7dPlanPct", "gemini", "7d", "weekly7dEnd"],
+              ["claude5hPlanPct", "claudeGpt", "5h", "session5hEnd"],
+              ["claude7dPlanPct", "claudeGpt", "7d", "weekly7dEnd"],
+            ];
+            const applied = {};
+            for (const [key, bk, wk, endKey] of fields) {
+              if (!(key in body)) continue;
+              const rawVal = body[key];
+              sub[bk] = sub[bk] || {};
+              sub[bk].manualAccountOverrides = sub[bk].manualAccountOverrides || {};
+              sub[bk].manualAccountOverrides[wk] = sub[bk].manualAccountOverrides[wk] || {};
+              if (rawVal === null || rawVal === "") {
+                delete sub[bk].manualAccountOverrides[wk][accId];
+                applied[key] = null;
+              } else {
+                const num = Number(rawVal);
+                if (!Number.isFinite(num) || num < 0 || num > 100) {
+                  return jsonResponse(400, { error: `Invalid ${key}: must be 0..100` });
+                }
+                sub[bk].manualAccountOverrides[wk][accId] = {
+                  planPct: round1(num),
+                  setAtTs: nowTs,
+                  cycleEndIso: sub[bk][endKey] || null,
+                };
+                applied[key] = round1(num);
+              }
+            }
+            await setSetting(db, "subscription", sub);
+            await logAudit(db, accId, "usage_manual_set", applied);
+            const fresh = await db.prepare("SELECT * FROM accounts WHERE id = ?").bind(accId).first();
+            return jsonResponse(200, {
+              ok: true,
+              applied,
               account: await buildAccountStatus(db, fresh),
               overview: await buildAdminOverview(db),
             });
