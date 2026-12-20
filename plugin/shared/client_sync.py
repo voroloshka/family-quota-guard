@@ -674,13 +674,25 @@ def parse_agy_usage_output(raw_stdout: str) -> dict[str, dict[str, dict[str, Any
     return out or None
 
 
+def _win_hidden_subprocess_kwargs(*, detached: bool = False) -> dict[str, Any]:
+    if os.name != "nt":
+        return {"start_new_session": True} if detached else {}
+    si = subprocess.STARTUPINFO()
+    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    si.wShowWindow = 0
+    flags = 0x08000000  # CREATE_NO_WINDOW
+    if detached:
+        flags |= 0x00000200  # CREATE_NEW_PROCESS_GROUP
+    return {"creationflags": flags, "startupinfo": si}
+
+
 def _probe_agy_cli_usage(data_dir: Path, timeout: float = 9.0) -> dict[str, dict[str, dict[str, Any]]] | None:
     agy_bin = _find_agy_binary()
     if not agy_bin:
         return None
     env = dict(os.environ)
     env["FQG_INTERNAL_PROBE"] = "1"
-    creationflags = 0x08000000 if os.name == "nt" else 0
+    win_kw = _win_hidden_subprocess_kwargs(detached=False)
 
     try:
         st = Path(agy_bin).stat()
@@ -704,7 +716,7 @@ def _probe_agy_cli_usage(data_dir: Path, timeout: float = 9.0) -> dict[str, dict
                 errors="replace",
                 env=env,
                 timeout=timeout,
-                creationflags=creationflags,
+                **win_kw,
             )
             if p1.returncode == 0:
                 parsed = parse_agy_usage_output(p1.stdout)
@@ -724,7 +736,7 @@ def _probe_agy_cli_usage(data_dir: Path, timeout: float = 9.0) -> dict[str, dict
             errors="replace",
             env=env,
             timeout=timeout,
-            creationflags=creationflags,
+            **win_kw,
         )
         if p2.returncode == 0:
             return parse_agy_usage_output(p2.stdout)
@@ -747,13 +759,15 @@ def spawn_background_ls_sync(data_dir: Path, cooldown_sec: float = 45.0) -> bool
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.DEVNULL,
         "stderr": subprocess.DEVNULL,
+        **_win_hidden_subprocess_kwargs(detached=True),
     }
+    py_exe = sys.executable
     if os.name == "nt":
-        kwargs["creationflags"] = 0x08000000 | 0x00000008
-    else:
-        kwargs["start_new_session"] = True
+        pyw = Path(sys.executable).with_name("pythonw.exe")
+        if pyw.is_file():
+            py_exe = str(pyw)
     try:
-        subprocess.Popen([sys.executable, str(script_path), f"--data-dir={data_dir}"], **kwargs)
+        subprocess.Popen([py_exe, str(script_path), f"--data-dir={data_dir}"], **kwargs)
         return True
     except Exception:
         return False
