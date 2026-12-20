@@ -1530,16 +1530,19 @@ export default {
             const row = await db.prepare("SELECT * FROM accounts WHERE id = ?").bind(accId).first();
             if (!row) return jsonResponse(404, { error: "Account not found" });
             const body = await readJsonBody(request);
+            const rebalance = body.rebalance !== false;
+            const overviewBefore = rebalance ? await buildAdminOverview(db) : null;
             const sub = (await getSetting(db, "subscription")) || {};
             const nowTs = Date.now() / 1000.0;
             const fields = [
-              ["gemini5hPlanPct", "gemini", "5h", "session5hEnd"],
-              ["gemini7dPlanPct", "gemini", "7d", "weekly7dEnd"],
-              ["claude5hPlanPct", "claudeGpt", "5h", "session5hEnd"],
-              ["claude7dPlanPct", "claudeGpt", "7d", "weekly7dEnd"],
+              ["gemini5hPlanPct", "gemini", "5h", "session5h", "session5hEnd", "gemini5hPct"],
+              ["gemini7dPlanPct", "gemini", "7d", "weekly7d", "weekly7dEnd", "gemini7dPct"],
+              ["claude5hPlanPct", "claudeGpt", "5h", "session5h", "session5hEnd", "claude5hPct"],
+              ["claude7dPlanPct", "claudeGpt", "7d", "weekly7d", "weekly7dEnd", "claude7dPct"],
             ];
             const applied = {};
-            for (const [key, bk, wk, endKey] of fields) {
+            const rebalanced = {};
+            for (const [key, bk, wk, winProp, endKey, shareProp] of fields) {
               if (!(key in body)) continue;
               const rawVal = body[key];
               sub[bk] = sub[bk] || {};
@@ -1553,20 +1556,52 @@ export default {
                 if (!Number.isFinite(num) || num < 0 || num > 100) {
                   return jsonResponse(400, { error: `Invalid ${key}: must be 0..100` });
                 }
+                const targetPct = round1(num);
+                const cycleEndIso = sub[bk][endKey] || null;
                 sub[bk].manualAccountOverrides[wk][accId] = {
-                  planPct: round1(num),
+                  planPct: targetPct,
                   setAtTs: nowTs,
-                  cycleEndIso: sub[bk][endKey] || null,
+                  cycleEndIso,
                 };
-                applied[key] = round1(num);
+                applied[key] = targetPct;
+
+                if (rebalance && overviewBefore) {
+                  const poolUsed = Number(((overviewBefore.familyPool || {})[bk] || {})[winProp]?.familyPct || 0.0);
+                  const others = (overviewBefore.accounts || []).filter((a) => a.id !== accId && a.enabled);
+                  if (others.length > 0 && poolUsed > 0.0) {
+                    const remainingPool = Math.max(0.0, round1(poolUsed - targetPct));
+                    const otherWeights = others.map((a) => Number(((a[bk] || {})[winProp] || {}).planPct || 0.0));
+                    const sumUsed = otherWeights.reduce((s, v) => s + v, 0.0);
+                    const shareWeights = others.map((a) => Math.max(0.1, Number(a[shareProp] || 50.0)));
+                    const sumShare = shareWeights.reduce((s, v) => s + v, 0.0);
+                    let allocated = 0.0;
+                    others.forEach((o, idx) => {
+                      let oPct;
+                      if (idx === others.length - 1) {
+                        oPct = Math.max(0.0, round1(remainingPool - allocated));
+                      } else {
+                        const w = sumUsed > 0.0 ? otherWeights[idx] / sumUsed : shareWeights[idx] / sumShare;
+                        oPct = Math.max(0.0, round1(remainingPool * w));
+                        allocated = round1(allocated + oPct);
+                      }
+                      sub[bk].manualAccountOverrides[wk][o.id] = {
+                        planPct: oPct,
+                        setAtTs: nowTs,
+                        cycleEndIso,
+                      };
+                      rebalanced[`${o.id}.${key}`] = oPct;
+                    });
+                  }
+                }
               }
             }
             await setSetting(db, "subscription", sub);
-            await logAudit(db, accId, "usage_manual_set", applied);
+            await logAudit(db, accId, "usage_manual_set", { applied, rebalanced });
             const fresh = await db.prepare("SELECT * FROM accounts WHERE id = ?").bind(accId).first();
             return jsonResponse(200, {
               ok: true,
               applied,
+              rebalanced,
               account: await buildAccountStatus(db, fresh),
               overview: await buildAdminOverview(db),
             });
