@@ -1126,7 +1126,7 @@ def sync_with_server(
                         "autoCalibrated": auto_cal_ok,
                     },
                 )
-            _backup_family_state(data_dir, cfg, active_server_url, min_interval_sec=60.0, timeout=3.5)
+            _backup_family_state(data_dir, cfg, active_server_url, min_interval_sec=900.0, timeout=3.5)
             atomic_write_json(
                 cache_path,
                 {

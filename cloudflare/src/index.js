@@ -232,9 +232,55 @@ async function authenticateAccount(db, token) {
   return row || null;
 }
 
-async function computeBucketStats(db, sub, nowSec, accountRow = null) {
-  const out = {};
+let _usageRowsCache = null;
+let _lastPruneSec = 0;
+
+function invalidateUsageCache() {
+  _usageRowsCache = null;
+}
+
+async function loadUsageRowsByBucket(db, nowSec) {
   const cutoffFetch = nowSec - (WINDOW_7D_SEC + 86400);
+  if (
+    _usageRowsCache &&
+    nowSec - _usageRowsCache.fetchedAt <= 45.0 &&
+    _usageRowsCache.cutoff <= cutoffFetch + 60.0
+  ) {
+    return _usageRowsCache.byBucket;
+  }
+  const res = await db
+    .prepare(
+      `SELECT account_id, device_id, hostname, ts, model_label, bucket,
+              input_tokens, cache_read_tokens, output_tokens, quota_units
+       FROM usage_events
+       WHERE ts >= ?
+       ORDER BY ts ASC`
+    )
+    .bind(cutoffFetch)
+    .all();
+  const byBucket = { gemini: [], claudeGpt: [] };
+  for (const r of res.results || []) {
+    if (r.bucket === "claudeGpt") byBucket.claudeGpt.push(r);
+    else byBucket.gemini.push(r);
+  }
+  _usageRowsCache = { fetchedAt: nowSec, cutoff: cutoffFetch, byBucket };
+  return byBucket;
+}
+
+async function maybePruneOldEvents(db, nowSec) {
+  if (nowSec - _lastPruneSec < 21600) return;
+  _lastPruneSec = nowSec;
+  const pruneBefore = nowSec - (WINDOW_7D_SEC + 2 * 86400);
+  try {
+    await db.prepare("DELETE FROM usage_events WHERE ts < ?").bind(pruneBefore).run();
+  } catch {
+    // non-fatal
+  }
+}
+
+async function computeBucketStats(db, sub, nowSec, accountRow = null, prefetchedByBucket = null) {
+  const out = {};
+  const byBucket = prefetchedByBucket || (await loadUsageRowsByBucket(db, nowSec));
 
   for (const bucket of ["gemini", "claudeGpt"]) {
     const bSub = sub[bucket] || {};
@@ -244,18 +290,7 @@ async function computeBucketStats(db, sub, nowSec, accountRow = null) {
       ? Number((bucket === "claudeGpt" ? accountRow.reset_claude_ts : accountRow.reset_gemini_ts) || 0.0)
       : 0.0;
 
-    const res = await db
-      .prepare(
-        `SELECT account_id, device_id, hostname, ts, model_label,
-                input_tokens, cache_read_tokens, output_tokens, quota_units
-         FROM usage_events
-         WHERE bucket = ? AND ts >= ?
-         ORDER BY ts ASC`
-      )
-      .bind(bucket, cutoffFetch)
-      .all();
-
-    const rows = res.results || [];
+    const rows = byBucket[bucket] || [];
     const allTs = rows.map((r) => Number(r.ts));
 
     const [s5Start, s5Reset, s5Active] = computeCycleBounds(allTs, bSub.session5hStart, WINDOW_5H_SEC, nowSec, bSub.session5hEnd);
@@ -726,7 +761,8 @@ async function buildAdminOverview(db, nowSec = null) {
   const curNow = nowSec === null ? Date.now() / 1000.0 : nowSec;
   const { sub, defaults } = await ensureSettings(db);
   const auth = (await getSetting(db, "auth")) || {};
-  const familyPool = await computeBucketStats(db, sub, curNow, null);
+  const rowsByBucket = await loadUsageRowsByBucket(db, curNow);
+  const familyPool = await computeBucketStats(db, sub, curNow, null, rowsByBucket);
 
   const accRes = await db.prepare("SELECT * FROM accounts ORDER BY is_admin DESC, created_at ASC").all();
   const devRes = await db.prepare("SELECT * FROM account_devices ORDER BY last_seen_at DESC").all();
@@ -738,7 +774,7 @@ async function buildAdminOverview(db, nowSec = null) {
   }
   const accounts = [];
   for (const r of accRes.results || []) {
-    const buckets = await computeBucketStats(db, sub, curNow, r);
+    const buckets = await computeBucketStats(db, sub, curNow, r, rowsByBucket);
     accounts.push(formatAccountStatus(r, sub, buckets, devsByAcc.get(r.id) || []));
   }
 
@@ -808,6 +844,8 @@ async function ingestEvents(db, accountId, events, defaultDeviceId = "", default
   for (let i = 0; i < stmts.length; i += 100) {
     await db.batch(stmts.slice(i, i + 100));
   }
+  invalidateUsageCache();
+  await maybePruneOldEvents(db, nowSec);
   return stmts.length;
 }
 

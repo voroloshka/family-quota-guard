@@ -128,9 +128,17 @@ def handle_pre_invocation(data_dir: Path, payload: dict[str, Any], cfg: dict[str
     user_prompt = str(payload.get("lastUserInput") or "")
     transcript_path = str(payload.get("transcriptPath") or "")
 
-    res = sync_with_server(data_dir, model_name, is_subagent_heavy=False, force_ls=False, include_weekly="cached", timeout=2.5)
-    acc = res.get("account") if isinstance(res.get("account"), dict) else None
-    decision = res.get("decision") or {"action": "allow"}
+    cache_path = data_dir / "state-cache.json"
+    cached = load_json(cache_path, {})
+    cached_acc = cached.get("account") if isinstance(cached, dict) else None
+    cached_at = float(cached.get("cachedAt") or 0.0) if isinstance(cached, dict) else 0.0
+    if isinstance(cached_acc, dict) and (time.time() - cached_at) < 180.0:
+        acc = cached_acc
+        decision = evaluate_policy(acc, model_name, is_subagent_heavy=False)
+    else:
+        res = sync_with_server(data_dir, model_name, is_subagent_heavy=False, force_ls=False, include_weekly="cached", timeout=2.5)
+        acc = res.get("account") if isinstance(res.get("account"), dict) else None
+        decision = res.get("decision") or {"action": "allow"}
     action = decision.get("action")
 
     est = _build_enriched_estimate(acc, model_name, user_prompt, transcript_path, is_subagent=False)
@@ -229,8 +237,7 @@ def handle_pre_invocation(data_dir: Path, payload: dict[str, Any], cfg: dict[str
 
 
 def handle_post_invocation(data_dir: Path, payload: dict[str, Any]) -> dict[str, Any]:
-    model_name = str(payload.get("modelName") or "")
-    sync_with_server(data_dir, model_name, is_subagent_heavy=False, force_ls=True, include_weekly="background", timeout=2.5)
+    # Defer server sync to handle_stop (end of completed task) to save D1 row reads
     return {}
 
 
@@ -277,7 +284,7 @@ def handle_pre_tool_use(data_dir: Path, payload: dict[str, Any]) -> dict[str, An
     cached = load_json(cache_path, {})
     acc = cached.get("account") if isinstance(cached, dict) else None
     cached_at = float(cached.get("cachedAt") or 0.0) if isinstance(cached, dict) else 0.0
-    cache_fresh = isinstance(acc, dict) and (time.time() - cached_at) < 15.0
+    cache_fresh = isinstance(acc, dict) and (time.time() - cached_at) < 180.0
 
     if not cache_fresh:
         res = sync_with_server(data_dir, sub_model, is_subagent_heavy=sub_heavy, force_ls=False, include_weekly="cached", timeout=1.8)
