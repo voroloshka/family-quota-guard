@@ -283,18 +283,42 @@ def http_req_failover(
     auth_mode: str = "account",
     admin_override: str = "",
     timeout: float = 5.0,
+    data_dir: Path | None = None,
+    cooldown_sec: float = 60.0,
 ) -> tuple[int, dict[str, Any], str]:
     """Send request to primary server and automatically fail over on outage or D1 limits."""
     endpoints = get_server_endpoints(cfg)
     if not endpoints:
         return 0, {"error": "Не настроен serverUrl"}, ""
 
+    cd_path: Path | None = None
+    cooldowns: dict[str, float] = {}
+    if cooldown_sec > 0:
+        eff_dir = data_dir or resolve_data_dir()
+        cd_path = eff_dir / "server-cooldowns.json"
+        raw_cd = load_json(cd_path, {})
+        if isinstance(raw_cd, dict):
+            now_cd = time.time()
+            cooldowns = {
+                str(k): float(v)
+                for k, v in raw_cd.items()
+                if isinstance(v, (int, float)) and (now_cd - float(v)) < cooldown_sec
+            }
+
+    if cooldowns:
+        healthy = [ep for ep in endpoints if ep["serverUrl"] not in cooldowns]
+        cooling = [ep for ep in endpoints if ep["serverUrl"] in cooldowns]
+        ordered_endpoints = healthy + cooling
+    else:
+        ordered_endpoints = endpoints
+
     rel_path = path if path.startswith("/") else f"/{path}"
     last_code = 0
     last_resp: dict[str, Any] = {"error": "Сервер недоступен"}
-    last_url = endpoints[0]["serverUrl"]
+    last_url = ordered_endpoints[0]["serverUrl"]
+    cd_dirty = False
 
-    for ep in endpoints:
+    for ep in ordered_endpoints:
         url = ep["serverUrl"]
         headers: dict[str, str] = {}
         if auth_mode == "account":
@@ -310,8 +334,18 @@ def http_req_failover(
         code, resp = http_req(method, f"{url}{rel_path}", payload, headers=headers, timeout=timeout)
         last_code, last_resp, last_url = code, resp, url
         if not _is_failover_response(code, resp):
+            if url in cooldowns:
+                cooldowns.pop(url, None)
+                cd_dirty = True
+            if cd_dirty and cd_path is not None:
+                atomic_write_json(cd_path, cooldowns)
             return code, resp, url
+        if cooldown_sec > 0:
+            cooldowns[url] = time.time()
+            cd_dirty = True
 
+    if cd_dirty and cd_path is not None:
+        atomic_write_json(cd_path, cooldowns)
     return last_code, last_resp, last_url
 
 
@@ -347,7 +381,7 @@ def _backup_family_state(
     cfg: dict[str, Any],
     active_url: str,
     *,
-    min_interval_sec: float = 60.0,
+    min_interval_sec: float = 900.0,
     timeout: float = 3.5,
 ) -> bool:
     """Persist latest snapshot of all family accounts & subscription locally for failover restore."""
@@ -1073,6 +1107,7 @@ def sync_with_server(
                 payload,
                 auth_mode="account",
                 timeout=timeout,
+                data_dir=data_dir,
             )
             if used_url:
                 active_server_url = used_url
@@ -1175,6 +1210,8 @@ def sync_with_server(
         "connection": {
             "serverUrl": active_server_url,
             "primaryServerUrl": server_url,
+            "fallbackServers": [ep["serverUrl"] for ep in endpoints[1:]],
+            "allServers": [ep["serverUrl"] for ep in endpoints],
             "fallbackServersCount": max(0, len(endpoints) - 1),
             "hasAccountToken": bool(account_token),
             "accountTokenPreview": (account_token[:12] + "...") if len(account_token) > 12 else ("***" if account_token else ""),

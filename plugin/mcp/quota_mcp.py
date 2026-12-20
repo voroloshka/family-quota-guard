@@ -93,6 +93,7 @@ def _admin_req(
         auth_mode="admin",
         admin_override=str(args.get("adminToken") or "").strip(),
         timeout=timeout,
+        data_dir=DATA_DIR,
     )
     return code, resp
 
@@ -158,11 +159,15 @@ TOOLS_SPEC = [
     {
         "name": "save_client_config",
         "title": "Save Client Config",
-        "description": "App-only: save serverUrl, accountToken, offlineBehavior.",
+        "description": "App-only: save serverUrl, fallbackServers, accountToken, offlineBehavior.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "serverUrl": {"type": "string"},
+                "fallbackServers": {
+                    "type": ["array", "string"],
+                    "items": {"type": "string"},
+                },
                 "accountToken": {"type": "string"},
                 "offlineBehavior": {"type": "string", "enum": ["use_cache", "fail_closed", "fail_open"]},
             },
@@ -462,6 +467,35 @@ def handle_message(msg: dict[str, Any]) -> None:
             cfg = _load_config()
             if "serverUrl" in args and str(args["serverUrl"]).strip():
                 cfg["serverUrl"] = str(args["serverUrl"]).strip().rstrip("/")
+            if "fallbackServers" in args:
+                raw_fb = args["fallbackServers"]
+                if isinstance(raw_fb, str):
+                    items = [p.strip() for p in raw_fb.replace(";", "\n").replace(",", "\n").splitlines()]
+                elif isinstance(raw_fb, list):
+                    items = [str(p).strip() for p in raw_fb]
+                else:
+                    items = []
+                existing_meta: dict[str, dict[str, Any]] = {}
+                for old in cfg.get("fallbackServers") or []:
+                    if isinstance(old, dict) and old.get("serverUrl"):
+                        existing_meta[str(old["serverUrl"]).strip().rstrip("/")] = old
+                primary_u = str(cfg.get("serverUrl") or "").strip().rstrip("/")
+                seen_fb: set[str] = set()
+                new_fb: list[dict[str, Any]] = []
+                for item in items:
+                    u = item.rstrip("/")
+                    if not u or u == primary_u or u in seen_fb:
+                        continue
+                    seen_fb.add(u)
+                    entry: dict[str, Any] = {"serverUrl": u}
+                    prev = existing_meta.get(u)
+                    if prev:
+                        if prev.get("accountToken"):
+                            entry["accountToken"] = str(prev["accountToken"])
+                        if prev.get("adminToken"):
+                            entry["adminToken"] = str(prev["adminToken"])
+                    new_fb.append(entry)
+                cfg["fallbackServers"] = new_fb
             if "accountToken" in args and str(args["accountToken"]).strip():
                 cfg["accountToken"] = str(args["accountToken"]).strip()
             if "offlineBehavior" in args:

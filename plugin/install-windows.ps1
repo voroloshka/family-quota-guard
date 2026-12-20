@@ -150,7 +150,7 @@ function Add-FallbackEntry([object]$Entry) {
     }
 }
 if (-not [string]::IsNullOrWhiteSpace($FallbackServerUrl)) {
-    foreach ($part in ($FallbackServerUrl -split ",")) {
+    foreach ($part in ($FallbackServerUrl -split "[,;]")) {
         Add-FallbackEntry $part
     }
 }
@@ -186,15 +186,18 @@ if ($resolvedFallbacks.Count -gt 0) {
     Write-Host "Fallback URL(s): $(($resolvedFallbacks | ForEach-Object { $_.serverUrl }) -join ', ')"
 }
 
-try {
-    $uri = [System.Uri]$cfgOut.serverUrl
-    if ($uri.Host -and $uri.Host -ne "127.0.0.1" -and $uri.Host -ne "localhost") {
-        $null = [System.Net.Dns]::GetHostAddresses($uri.Host)
-        Write-Host "DNS check OK: $($uri.Host)"
+$urlsToCheck = @($cfgOut.serverUrl) + @($resolvedFallbacks | ForEach-Object { $_.serverUrl })
+foreach ($chkUrl in $urlsToCheck) {
+    try {
+        $uri = [System.Uri]$chkUrl
+        if ($uri.Host -and $uri.Host -ne "127.0.0.1" -and $uri.Host -ne "localhost") {
+            $null = [System.Net.Dns]::GetHostAddresses($uri.Host)
+            Write-Host "DNS check OK: $($uri.Host)"
+        }
+    } catch {
+        Write-Host ""
+        Write-Host "[!] ВНИМАНИЕ: не удалось разрешить DNS для $chkUrl"
+        Write-Host "    Если сервер не открывается, поставьте DNS 1.1.1.1 / 8.8.8.8 в настройках сети/VPN"
+        Write-Host "    или добавьте в C:\Windows\System32\drivers\etc\hosts: 104.21.33.245 $($uri.Host)"
     }
-} catch {
-    Write-Host ""
-    Write-Host "[!] ВНИМАНИЕ: не удалось разрешить DNS для $($cfgOut.serverUrl)"
-    Write-Host "    Если сервер не открывается, поставьте DNS 1.1.1.1 / 8.8.8.8 в настройках сети/VPN"
-    Write-Host "    или добавьте в C:\Windows\System32\drivers\etc\hosts: 104.21.33.245 $($uri.Host)"
 }

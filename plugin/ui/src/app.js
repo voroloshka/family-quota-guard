@@ -8,7 +8,7 @@ const app = new App({ name: "Family Quota Guard", version: "1.0.0" }, {});
 
 const state = {
   tab: "member",
-  autoRefresh: true,
+  autoRefresh: false,
   snapshot: null,
   adminAuthed: false,
   adminTokenDraft: "",
@@ -443,12 +443,20 @@ function renderAdminTab() {
 
 function renderSetupTab() {
   const conn = state.snapshot?.connection || {};
+  const primaryUrl = conn.primaryServerUrl || conn.serverUrl || "http://127.0.0.1:8787";
+  const fallbacksText = Array.isArray(conn.fallbackServers) ? conn.fallbackServers.join("\n") : "";
+  const totalServers = Array.isArray(conn.allServers) && conn.allServers.length ? conn.allServers.length : 1;
   return `
     <div class="card">
       <div class="card-title">Подключение к серверу Family Quota Guard</div>
+      <div class="sub mb8">Активный сервер: <code>${esc(conn.serverUrl || primaryUrl)}</code> · Всего в пуле: <strong>${totalServers}</strong></div>
       <div class="mb8">
-        <label>URL сервера</label>
-        <input id="cfgUrl" value="${esc(conn.serverUrl || "http://127.0.0.1:8787")}" placeholder="http://192.168.1.10:8787" />
+        <label>Основной URL сервера (Сервер 1)</label>
+        <input id="cfgUrl" value="${esc(primaryUrl)}" placeholder="https://family-quota-guard.example.workers.dev" />
+      </div>
+      <div class="mb8">
+        <label>Резервные серверы (Сервер 2, Сервер 3... — по одному URL в строке)</label>
+        <textarea id="cfgFallbacks" rows="3" placeholder="https://backup-server-2.workers.dev&#10;https://backup-server-3.workers.dev">${esc(fallbacksText)}</textarea>
       </div>
       <div class="mb8">
         <label>Account Token (текущий: ${esc(conn.accountTokenPreview || "не задан")})</label>
@@ -525,8 +533,11 @@ function render() {
   const cfgSave = document.getElementById("cfgSaveBtn");
   if (cfgSave) {
     cfgSave.onclick = async () => {
+      const fbRaw = document.getElementById("cfgFallbacks")?.value || "";
+      const fbList = fbRaw.split(/[\r\n,;]+/).map((s) => s.trim()).filter(Boolean);
       const payload = {
         serverUrl: document.getElementById("cfgUrl").value.trim(),
+        fallbackServers: fbList,
         offlineBehavior: document.getElementById("cfgOffline").value,
       };
       const tok = document.getElementById("cfgTok").value.trim();
@@ -789,8 +800,8 @@ async function boot() {
   if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
   if (!state.snapshot) await refreshMember();
   window.setInterval(() => {
-    if (state.autoRefresh && state.tab === "member") refreshMember();
-  }, 5000);
+    if (!document.hidden && state.autoRefresh && state.tab === "member") refreshMember();
+  }, 30000);
 }
 
 boot();
