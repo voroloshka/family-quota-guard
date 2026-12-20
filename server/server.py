@@ -264,6 +264,34 @@ class QuotaRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True, "account": account, "overview": self.db.build_admin_overview()})
             return
 
+        if path.startswith("/api/v1/admin/accounts/") and path.endswith("/set-usage"):
+            if not self._require_admin():
+                return
+            parts = [p for p in path.split("/") if p]
+            if len(parts) != 6:
+                self._send_json(400, {"error": "Invalid account path"})
+                return
+            acc_id = parts[4]
+            try:
+                account, applied, rebalanced = self.db.set_account_usage(acc_id, body)
+            except KeyError:
+                self._send_json(404, {"error": "Account not found"})
+                return
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "applied": applied,
+                    "rebalanced": rebalanced,
+                    "account": account,
+                    "overview": self.db.build_admin_overview(),
+                },
+            )
+            return
+
         if path == "/api/v1/admin/parse-usage":
             if not self._require_admin():
                 return

@@ -544,6 +544,7 @@ class QuotaDatabase:
                 live_updated_iso: str | None,
                 cycle_end_iso: str | None,
                 baseline_split: dict[str, Any] | None = None,
+                manual_override: dict[str, Any] | None = None,
             ) -> dict[str, Any]:
                 cycle_iso = utc_iso(start_ts) if start_ts is not None else None
                 live_updated_ts = parse_iso_ts(live_updated_iso) if live_updated_iso else 0.0
@@ -586,6 +587,12 @@ class QuotaDatabase:
                 acc_uncached = 0
                 acc_cache = 0
                 acc_calls = 0
+                post_manual_units = 0.0
+                manual_set_at = (
+                    float(manual_override.get("setAtTs") or 0.0)
+                    if (account_row and isinstance(manual_override, dict))
+                    else 0.0
+                )
                 by_model: dict[str, dict[str, Any]] = {}
                 by_dev: dict[str, dict[str, Any]] = {}
 
@@ -612,6 +619,8 @@ class QuotaDatabase:
                         fam_calls += 1
                         if account_row and r["account_id"] == account_row["id"] and ts_val > acc_reset_ts:
                             acc_units += u
+                            if manual_set_at > 0.0 and ts_val > manual_set_at:
+                                post_manual_units += u
                             if split_active:
                                 if ts_val <= live_updated_ts:
                                     conf_acc_units += u
@@ -720,6 +729,24 @@ class QuotaDatabase:
                     scale_ratio = 1.0
                     out_used_units = round(acc_units, 3)
 
+                if (
+                    account_row
+                    and isinstance(manual_override, dict)
+                    and manual_override.get("planPct") is not None
+                    and acc_reset_ts <= manual_set_at
+                ):
+                    ov_end_iso = str(manual_override.get("cycleEndIso") or "")
+                    ov_active = (not ov_end_iso) or (
+                        parse_iso_ts(ov_end_iso) > now and (not cycle_end_iso or cycle_end_iso == ov_end_iso)
+                    )
+                    if ov_active:
+                        delta_pct = (post_manual_units / limit_total) * 100.0 if limit_total > 0 else 0.0
+                        raw_manual_pct = max(0.0, float(manual_override["planPct"]) + delta_pct)
+                        eff_share_pct = min(100.0, share_pct + (bonus_units / max(0.001, limit_total)) * 100.0)
+                        plan_pct = round(raw_manual_pct, 1)
+                        personal_pct = round((raw_manual_pct / max(0.1, eff_share_pct)) * 100.0, 1)
+                        out_used_units = round(limit_total * (raw_manual_pct / 100.0), 3)
+
                 models_sorted = sorted(by_model.values(), key=lambda x: x["units"], reverse=True)
                 for m in models_sorted:
                     m["units"] = round(m["units"], 3)
@@ -784,6 +811,10 @@ class QuotaDatabase:
                 sh5 = sh7 = 100.0
                 b5 = b7 = 0.0
 
+            manual_ov_all = b_sub.get("manualAccountOverrides") or {}
+            manual_5h = (manual_ov_all.get("5h") or {}).get(account_row["id"]) if account_row else None
+            manual_7d = (manual_ov_all.get("7d") or {}).get(account_row["id"]) if account_row else None
+
             d5 = _agg(
                 s5_start,
                 (s5_start + WINDOW_5H_SEC) if s5_start is not None else None,
@@ -799,6 +830,7 @@ class QuotaDatabase:
                 b_sub.get("live5hUpdatedAt"),
                 b_sub.get("session5hEnd"),
                 b_sub.get("baselineSplit5h"),
+                manual_5h,
             )
             d5["resetInSec"] = s5_reset
             d5["active"] = s5_active
@@ -820,6 +852,7 @@ class QuotaDatabase:
                 b_sub.get("live7dUpdatedAt"),
                 b_sub.get("weekly7dEnd"),
                 b_sub.get("baselineSplit7d"),
+                manual_7d,
             )
             d7["resetInSec"] = w7_reset
             d7["active"] = w7_active
@@ -1118,10 +1151,91 @@ class QuotaDatabase:
                     "UPDATE accounts SET reset_gemini_ts = ?, reset_claude_ts = ? WHERE id = ?",
                     (now_ts, now_ts, account_id),
                 )
+            sub_reset = self._get_setting("subscription") or {}
+            reset_buckets = ["gemini"] if bucket == "gemini" else (["claudeGpt"] if bucket == "claudeGpt" else ["gemini", "claudeGpt"])
+            touched = False
+            for bk in reset_buckets:
+                ov = (sub_reset.get(bk) or {}).get("manualAccountOverrides")
+                if isinstance(ov, dict):
+                    for wk in ("5h", "7d"):
+                        if isinstance(ov.get(wk), dict) and account_id in ov[wk]:
+                            del ov[wk][account_id]
+                            touched = True
+            if touched:
+                self._set_setting("subscription", sub_reset)
             self._log_audit(account_id, "usage_reset", {"bucket": bucket})
             self._conn.commit()
             new_row = dict(self._conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone())
             return self.build_account_status(new_row)
+
+    def set_account_usage(self, account_id: str, data: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        """Manually set account spent % (of total plan) with proportional pool rebalance across others."""
+        now_ts = time.time()
+        rebalance = data.get("rebalance") is not False
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
+            if not row:
+                raise KeyError("Account not found")
+            overview_before = self.build_admin_overview() if rebalance else None
+            sub = self._get_setting("subscription") or {}
+            fields = [
+                ("gemini5hPlanPct", "gemini", "5h", "session5h", "session5hEnd", "gemini5hPct"),
+                ("gemini7dPlanPct", "gemini", "7d", "weekly7d", "weekly7dEnd", "gemini7dPct"),
+                ("claude5hPlanPct", "claudeGpt", "5h", "session5h", "session5hEnd", "claude5hPct"),
+                ("claude7dPlanPct", "claudeGpt", "7d", "weekly7d", "weekly7dEnd", "claude7dPct"),
+            ]
+            applied: dict[str, Any] = {}
+            rebalanced: dict[str, Any] = {}
+            for key, bk, wk, win_prop, end_key, share_prop in fields:
+                if key not in data:
+                    continue
+                raw_val = data[key]
+                sub.setdefault(bk, {}).setdefault("manualAccountOverrides", {}).setdefault(wk, {})
+                if raw_val is None or raw_val == "":
+                    sub[bk]["manualAccountOverrides"][wk].pop(account_id, None)
+                    applied[key] = None
+                else:
+                    num = float(raw_val)
+                    if num < 0.0 or num > 100.0:
+                        raise ValueError(f"Invalid {key}: must be 0..100")
+                    target_pct = round(num, 1)
+                    cycle_end_iso = sub[bk].get(end_key)
+                    sub[bk]["manualAccountOverrides"][wk][account_id] = {
+                        "planPct": target_pct,
+                        "setAtTs": now_ts,
+                        "cycleEndIso": cycle_end_iso,
+                    }
+                    applied[key] = target_pct
+
+                    if rebalance and overview_before:
+                        pool_used = float(((overview_before.get("familyPool") or {}).get(bk) or {}).get(win_prop, {}).get("familyPct") or 0.0)
+                        others = [a for a in (overview_before.get("accounts") or []) if a.get("id") != account_id and a.get("enabled")]
+                        if others and pool_used > 0.0:
+                            rem_pool = max(0.0, round(pool_used - target_pct, 1))
+                            other_used = [float(((a.get(bk) or {}).get(win_prop) or {}).get("planPct") or 0.0) for a in others]
+                            sum_used = sum(other_used)
+                            other_shares = [max(0.1, float(a.get(share_prop) or 50.0)) for a in others]
+                            sum_shares = sum(other_shares)
+                            allocated = 0.0
+                            for idx, o in enumerate(others):
+                                if idx == len(others) - 1:
+                                    o_pct = max(0.0, round(rem_pool - allocated, 1))
+                                else:
+                                    w = (other_used[idx] / sum_used) if sum_used > 0.0 else (other_shares[idx] / sum_shares)
+                                    o_pct = max(0.0, round(rem_pool * w, 1))
+                                    allocated = round(allocated + o_pct, 1)
+                                sub[bk]["manualAccountOverrides"][wk][o["id"]] = {
+                                    "planPct": o_pct,
+                                    "setAtTs": now_ts,
+                                    "cycleEndIso": cycle_end_iso,
+                                }
+                                rebalanced[f"{o['id']}.{key}"] = o_pct
+
+            self._set_setting("subscription", sub)
+            self._log_audit(account_id, "usage_manual_set", {"applied": applied, "rebalanced": rebalanced})
+            self._conn.commit()
+            new_row = dict(self._conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone())
+            return self.build_account_status(new_row), applied, rebalanced
 
     def update_device(self, account_id: str, device_id: str, data: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
