@@ -335,6 +335,159 @@ def _format_reset_ru(reset_iso: str) -> str:
         return ""
 
 
+def _get_endpoint_admin_token(cfg: dict[str, Any], target_url: str) -> str:
+    for ep in get_server_endpoints(cfg):
+        if ep["serverUrl"] == target_url:
+            return ep["adminToken"]
+    return ""
+
+
+def _backup_family_state(
+    data_dir: Path,
+    cfg: dict[str, Any],
+    active_url: str,
+    *,
+    min_interval_sec: float = 60.0,
+    timeout: float = 3.5,
+) -> bool:
+    """Persist latest snapshot of all family accounts & subscription locally for failover restore."""
+    admin_tok = _get_endpoint_admin_token(cfg, active_url)
+    if not admin_tok or not active_url:
+        return False
+    backup_path = data_dir / "family-backup-state.json"
+    existing = load_json(backup_path, {})
+    now = time.time()
+    if (
+        isinstance(existing, dict)
+        and existing.get("sourceServerUrl") == active_url
+        and (now - float(existing.get("savedAtTs") or 0.0)) < min_interval_sec
+    ):
+        return False
+
+    code, resp = http_req(
+        "GET",
+        f"{active_url}/api/v1/admin/overview",
+        headers={"X-Admin-Token": admin_tok},
+        timeout=timeout,
+    )
+    if code != 200 or not resp.get("ok"):
+        return False
+    ov = resp.get("overview")
+    if not isinstance(ov, dict):
+        return False
+
+    sub = ov.get("subscription") or {}
+    accounts_out: list[dict[str, Any]] = []
+    for acc in ov.get("accounts") or []:
+        if not isinstance(acc, dict) or not acc.get("id"):
+            continue
+        accounts_out.append(
+            {
+                "id": acc.get("id"),
+                "displayName": acc.get("displayName", ""),
+                "email": acc.get("email", ""),
+                "enabled": bool(acc.get("enabled", True)),
+                "enforcementMode": acc.get("enforcementMode", "warn_only"),
+                "warnPct1": acc.get("warnPct1", 80),
+                "warnPct2": acc.get("warnPct2", 95),
+                "blockHeavySubagents": bool(acc.get("blockHeavySubagents", False)),
+                "gemini5hPct": acc.get("gemini5hPct", 50),
+                "gemini7dPct": acc.get("gemini7dPct", 50),
+                "claude5hPct": acc.get("claude5hPct", 50),
+                "claude7dPct": acc.get("claude7dPct", 50),
+                "bonusGemini5h": acc.get("bonusGemini5h", 0),
+                "bonusGemini7d": acc.get("bonusGemini7d", 0),
+                "bonusClaude5h": acc.get("bonusClaude5h", 0),
+                "bonusClaude7d": acc.get("bonusClaude7d", 0),
+                "usageSnapshot": {
+                    "gemini5h": ((acc.get("gemini") or {}).get("session5h") or {}).get("personalPct"),
+                    "gemini7d": ((acc.get("gemini") or {}).get("weekly7d") or {}).get("personalPct"),
+                    "claude5h": ((acc.get("claudeGpt") or {}).get("session5h") or {}).get("personalPct"),
+                    "claude7d": ((acc.get("claudeGpt") or {}).get("weekly7d") or {}).get("personalPct"),
+                },
+            }
+        )
+
+    atomic_write_json(
+        backup_path,
+        {
+            "savedAtTs": now,
+            "savedAtIso": utc_iso(),
+            "sourceServerUrl": active_url,
+            "subscription": {
+                "plan": sub.get("plan", "ultra_5x"),
+                "autoCalibrateOnExhausted": bool(sub.get("autoCalibrateOnExhausted", True)),
+                "lastCalibratedAt": sub.get("lastCalibratedAt"),
+            },
+            "accounts": accounts_out,
+        },
+    )
+    return True
+
+
+def _restore_family_state(
+    data_dir: Path,
+    cfg: dict[str, Any],
+    target_url: str,
+    timeout: float = 4.0,
+) -> int:
+    """Restore saved settings of all family accounts & subscription onto the failover server."""
+    admin_tok = _get_endpoint_admin_token(cfg, target_url)
+    if not admin_tok or not target_url:
+        return 0
+    backup = load_json(data_dir / "family-backup-state.json", {})
+    if not isinstance(backup, dict) or not backup.get("accounts"):
+        return 0
+
+    headers = {"X-Admin-Token": admin_tok}
+    sub = backup.get("subscription")
+    if isinstance(sub, dict):
+        sub_payload = {
+            k: sub[k]
+            for k in ("plan", "autoCalibrateOnExhausted")
+            if k in sub and sub[k] is not None
+        }
+        if sub_payload:
+            http_req("PATCH", f"{target_url}/api/v1/admin/subscription", sub_payload, headers=headers, timeout=timeout)
+
+    restored = 0
+    for acc in backup.get("accounts") or []:
+        if not isinstance(acc, dict) or not acc.get("id"):
+            continue
+        acc_id = str(acc["id"])
+        patch_payload = {
+            k: acc[k]
+            for k in (
+                "displayName",
+                "email",
+                "enabled",
+                "enforcementMode",
+                "warnPct1",
+                "warnPct2",
+                "blockHeavySubagents",
+                "gemini5hPct",
+                "gemini7dPct",
+                "claude5hPct",
+                "claude7dPct",
+                "bonusGemini5h",
+                "bonusGemini7d",
+                "bonusClaude5h",
+                "bonusClaude7d",
+            )
+            if k in acc and acc[k] is not None
+        }
+        code, resp = http_req(
+            "PATCH",
+            f"{target_url}/api/v1/admin/accounts/{acc_id}",
+            patch_payload,
+            headers=headers,
+            timeout=timeout,
+        )
+        if code == 200 and resp.get("ok"):
+            restored += 1
+    return restored
+
+
 def _auto_calibrate_on_failover(
     cfg: dict[str, Any],
     target_url: str,
@@ -345,11 +498,7 @@ def _auto_calibrate_on_failover(
 
     Supports both v3.0.0 servers (lsSnapshot) and legacy v1.0.0 servers (bucket/remainingPct).
     """
-    admin_tok = ""
-    for ep in get_server_endpoints(cfg):
-        if ep["serverUrl"] == target_url:
-            admin_tok = ep["adminToken"]
-            break
+    admin_tok = _get_endpoint_admin_token(cfg, target_url)
     if not admin_tok or not target_url or not ls_snapshot:
         return False
 
@@ -940,9 +1089,18 @@ def sync_with_server(
             prev_state = load_json(active_state_path, {})
             prev_url = str(prev_state.get("serverUrl") or "") if isinstance(prev_state, dict) else ""
             if active_server_url and active_server_url != prev_url:
+                restored_users = 0
                 auto_cal_ok = False
-                if prev_url and ls_snapshot:
-                    auto_cal_ok = _auto_calibrate_on_failover(cfg, active_server_url, ls_snapshot, timeout=4.0)
+                if prev_url:
+                    restored_users = _restore_family_state(data_dir, cfg, active_server_url, timeout=4.0)
+                    cal_snap = probe_antigravity_ls(
+                        data_dir,
+                        force=True,
+                        include_weekly="sync",
+                        allow_cli_without_ls=True,
+                    ) or ls_snapshot
+                    if cal_snap:
+                        auto_cal_ok = _auto_calibrate_on_failover(cfg, active_server_url, cal_snap, timeout=4.0)
                 atomic_write_json(
                     active_state_path,
                     {
@@ -950,9 +1108,11 @@ def sync_with_server(
                         "previousServerUrl": prev_url,
                         "switchedAt": time.time(),
                         "switchedAtIso": utc_iso(),
+                        "restoredUsers": restored_users,
                         "autoCalibrated": auto_cal_ok,
                     },
                 )
+            _backup_family_state(data_dir, cfg, active_server_url, min_interval_sec=60.0, timeout=3.5)
             atomic_write_json(
                 cache_path,
                 {
