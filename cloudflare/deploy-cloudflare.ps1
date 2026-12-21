@@ -1,4 +1,4 @@
-﻿param(
+param(
     [string]$AdminLogin = "admin",
     [string]$AdminPassword = "",
     [string]$BackupServerUrl = "",
@@ -126,8 +126,8 @@ try {
             $authStatus = Invoke-RestMethod -Uri "$workerUrl/api/v1/auth/status" -Method Get -Headers @{ "User-Agent" = "FamilyQuotaGuard/4.0" }
             if ($authStatus.needsAdminSetup) {
                 Write-Host ""
-                Write-Host "Первый запуск v4.0: задайте пароль для администратора '$resolvedLogin'."
-                $secPw = Read-Host "Введите пароль администратора (минимум 6 символов)" -AsSecureString
+                Write-Host "First run v4.0: set a password for admin login '$resolvedLogin'."
+                $secPw = Read-Host "Enter admin password (min 6 characters)" -AsSecureString
                 $resolvedPassword = ConvertFrom-SecureStringPlain $secPw
             }
         } catch {}
@@ -141,7 +141,7 @@ try {
     }
     $bootBody = @{
         login = $resolvedLogin
-        displayName = "Администратор"
+        displayName = "Admin"
     }
     if (-not [string]::IsNullOrWhiteSpace($resolvedPassword)) {
         $bootBody["password"] = $resolvedPassword

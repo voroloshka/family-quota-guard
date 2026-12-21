@@ -1,4 +1,4 @@
-﻿param(
+param(
     [string]$ServerUrl = "",
     [string]$BackupServerUrl = "",
     [string]$FallbackServerUrl = "",
@@ -148,22 +148,22 @@ $resolvedIsAdmin = if ($existingConfig -and $existingConfig.isAdmin) { [bool]$ex
 
 if ($Interactive) {
     Write-Host ""
-    Write-Host "=== Установка Family Quota Guard v4.0 ==="
-    Write-Host "Основной сервер : $resolvedUrl"
+    Write-Host "=== Family Quota Guard v4.0 Setup ==="
+    Write-Host "Primary server: $resolvedUrl"
     if ($resolvedBackupUrl -and $resolvedBackupUrl -ne $resolvedUrl) {
-        Write-Host "Резервный сервер: $resolvedBackupUrl"
+        Write-Host "Backup server : $resolvedBackupUrl"
     }
-    $inUrl = Read-Host "Сервер (Enter - оставить $resolvedUrl)"
+    $inUrl = Read-Host "Server URL (Enter to keep $resolvedUrl)"
     if (-not [string]::IsNullOrWhiteSpace($inUrl)) {
         $resolvedUrl = $inUrl.Trim().TrimEnd("/")
     }
-    $loginPrompt = if ($resolvedLogin) { "Логин участника (Enter - оставить '$resolvedLogin')" } else { "Логин участника (admin / dellsin / ...)" }
+    $loginPrompt = if ($resolvedLogin) { "Login (Enter to keep '$resolvedLogin')" } else { "Login (admin / dellsin / ...)" }
     $inLogin = Read-Host $loginPrompt
     if (-not [string]::IsNullOrWhiteSpace($inLogin)) {
         $resolvedLogin = $inLogin.Trim().ToLower()
     }
     if (-not [string]::IsNullOrWhiteSpace($resolvedLogin)) {
-        $pwHint = if ($resolvedAccTok) { "Пароль (Enter - оставить текущий вход)" } else { "Пароль" }
+        $pwHint = if ($resolvedAccTok) { "Password (Enter to keep current session)" } else { "Password" }
         $secPw = Read-Host $pwHint -AsSecureString
         $plainPw = ConvertFrom-SecureStringPlain $secPw
         if (-not [string]::IsNullOrWhiteSpace($plainPw)) {
@@ -197,17 +197,17 @@ if (-not [string]::IsNullOrWhiteSpace($resolvedLogin) -and -not [string]::IsNull
                 try {
                     $statusCode = [int]$_.Exception.Response.StatusCode
                     if ($statusCode -eq 401 -or $statusCode -eq 403) {
-                        throw "Неверный логин или пароль (HTTP $statusCode)."
+                        throw "Invalid login or password (HTTP $statusCode)."
                     }
                 } catch {
-                    if ($_.Exception.Message -like "Неверный логин*") { throw }
+                    if ($_.Exception.Message -like "Invalid login*") { throw }
                 }
             }
         }
     }
 
     if (-not $loginResp) {
-        throw "Не удалось войти на сервер ($($candidates -join ', ')): $loginErr"
+        throw "Failed to sign in ($($candidates -join ', ')): $loginErr"
     }
 
     $resolvedAccTok = if ($loginResp.sessionToken) { [string]$loginResp.sessionToken } else { [string]$loginResp.accountToken }
@@ -222,14 +222,14 @@ if (-not [string]::IsNullOrWhiteSpace($resolvedLogin) -and -not [string]::IsNull
     if ($loginResp.redirectServerUrl) {
         $redir = ([string]$loginResp.redirectServerUrl).Trim().TrimEnd("/")
         if ($redir -and $redir -ne $resolvedUrl) {
-            Write-Host "Сервер перенесён -> автоматический переход на $redir"
+            Write-Host "Server moved -> auto-switching to $redir"
             $resolvedUrl = $redir
         }
     }
     if ($loginResp.backupServerUrl) {
         $resolvedBackupUrl = ([string]$loginResp.backupServerUrl).Trim().TrimEnd("/")
     }
-    Write-Host "Вход выполнен: $resolvedLogin (admin=$resolvedIsAdmin)"
+    Write-Host "Signed in as: $resolvedLogin (admin=$resolvedIsAdmin)"
 }
 
 $resolvedFallbacks = @()
@@ -265,7 +265,7 @@ if ($cfgOut.backupServerUrl) {
     Write-Host "Backup URL: $($cfgOut.backupServerUrl)"
 }
 if (-not $resolvedAccTok) {
-    Write-Host "[!] Вход ещё не выполнен — откройте вкладку Family Quota Guard в Antigravity и введите логин и пароль."
+    Write-Host "[!] Not signed in yet - open the Family Quota Guard tab in Antigravity and sign in with login and password."
 }
 
 $urlsToCheck = @($cfgOut.serverUrl)
@@ -279,7 +279,7 @@ foreach ($chkUrl in $urlsToCheck) {
         }
     } catch {
         Write-Host ""
-        Write-Host "[!] ВНИМАНИЕ: не удалось разрешить DNS для $chkUrl"
-        Write-Host "    Если сервер не открывается, поставьте DNS 1.1.1.1 / 8.8.8.8 в настройках сети/VPN."
+        Write-Host "[!] WARNING: could not resolve DNS for $chkUrl"
+        Write-Host "    If the server does not open, set DNS 1.1.1.1 / 8.8.8.8 in network/VPN settings."
     }
 }
