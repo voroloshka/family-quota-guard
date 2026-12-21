@@ -14,7 +14,7 @@
    - **[install-family-quota-guard.bat](https://github.com/voroloshka/family-quota-guard/releases/latest/download/install-family-quota-guard.bat)** (сам скачает свежий `family-quota-guard.zip` и запустит установку)
    - Архив плагина: [family-quota-guard.zip](https://github.com/voroloshka/family-quota-guard/releases/latest/download/family-quota-guard.zip)
 2. Запустите `install-family-quota-guard.bat` двойным щелчком.
-3. Введите **логин и пароль**, выданные администратором (адрес сервера `https://family-quota-guard.b14meequotares.workers.dev` и резервный `https://family-quota-guard.b14meequota.workers.dev` уже заданы по умолчанию).
+3. Введите **логин и пароль**, выданные администратором (адрес сервера `https://family-quota-guard.bc1aude4mee.workers.dev` и резервный `https://family-quota-guard.b14meequota.workers.dev` уже заданы по умолчанию).
 
 Или одной командой PowerShell (из распакованной папки):
 ```powershell
@@ -36,7 +36,7 @@ bash cloudflare/deploy-cloudflare.sh --backup-url "https://family-quota-guard.b1
 ### 2. Быстрый перескок на выделенную Linux VM (1 команда)
 ```bash
 sudo bash server/install-linux.sh --port 8787 \
-  --import-from "https://family-quota-guard.b14meequotares.workers.dev" \
+  --import-from "https://family-quota-guard.bc1aude4mee.workers.dev" \
   --source-login admin --source-password "<ПАРОЛЬ_АДМИНА>" \
   --public-url "https://quota.example.com" --set-redirect
 ```

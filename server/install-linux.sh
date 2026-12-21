@@ -8,7 +8,7 @@
 #
 #   # 1-command jump from Cloudflare Worker (imports accounts, passwords, devices, quotas, ledger):
 #   sudo bash server/install-linux.sh --port 8787 \
-#     --import-from "https://family-quota-guard.b14meequotares.workers.dev" \
+#     --import-from "https://family-quota-guard.bc1aude4mee.workers.dev" \
 #     --source-login admin --source-password "YourAdminPassword" \
 #     --public-url "https://quota.example.com" --set-redirect
 

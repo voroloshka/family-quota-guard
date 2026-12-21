@@ -10,5 +10,5 @@ description: Управление лимитами подписки Google AI Ul
 ## Основные действия
 
 1. **Проверить лимиты / войти в аккаунт:** вызовите `open_quota_guard` (вкладка «Family Quota Guard»). Вход для участников и администратора выполняется по **логину и паролю** (`client_login` / `client_logout`).
-2. **Калибровка / ручная правка `%`:** администратор может передать реальный остаток `Settings → View Usage` (инструмент `calibrate_quota`), либо вручную задать `%` и режимы в админ-панели MCP App / Web Admin UI (`https://family-quota-guard.b14meequotares.workers.dev/`).
+2. **Калибровка / ручная правка `%`:** администратор может передать реальный остаток `Settings → View Usage` (инструмент `calibrate_quota`), либо вручную задать `%` и режимы в админ-панели MCP App / Web Admin UI (`https://family-quota-guard.bc1aude4mee.workers.dev/`).
 3. **Кластер, резерв и переезд на VM:** в разделе «Кластер» админки настраивается 1 резервный сервер (`backupServerUrl`), экспорт/импорт `state-bundle`, `pull-from-server` и автопереадресация клиентов (`redirectServerUrl`).

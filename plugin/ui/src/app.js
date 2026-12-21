@@ -4,7 +4,7 @@ import {
   applyHostStyleVariables,
 } from "@modelcontextprotocol/ext-apps";
 
-const DEFAULT_PRIMARY_URL = "https://family-quota-guard.b14meequotares.workers.dev";
+const DEFAULT_PRIMARY_URL = "https://family-quota-guard.bc1aude4mee.workers.dev";
 const DEFAULT_BACKUP_URL = "https://family-quota-guard.b14meequota.workers.dev";
 
 const app = new App({ name: "Family Quota Guard", version: "4.0.0" }, {});

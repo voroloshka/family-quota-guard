@@ -45,7 +45,7 @@ from shared.quota_core import (  # noqa: E402
 )
 
 PLUGIN_VERSION = "4.0.0"
-DEFAULT_PRIMARY_URL = "https://family-quota-guard.b14meequotares.workers.dev"
+DEFAULT_PRIMARY_URL = "https://family-quota-guard.bc1aude4mee.workers.dev"
 DEFAULT_BACKUP_URL = "https://family-quota-guard.b14meequota.workers.dev"
 
 _UNVERIFIED_SSL = ssl._create_unverified_context()

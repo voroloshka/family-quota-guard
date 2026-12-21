@@ -12,7 +12,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$DefaultCloudUrl = "https://family-quota-guard.b14meequotares.workers.dev"
+$DefaultCloudUrl = "https://family-quota-guard.bc1aude4mee.workers.dev"
 $DefaultBackupUrl = "https://family-quota-guard.b14meequota.workers.dev"
 
 function ConvertFrom-SecureStringPlain([Security.SecureString]$Sec) {

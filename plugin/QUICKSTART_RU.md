@@ -6,8 +6,8 @@
 1. Скачайте **`install-family-quota-guard.bat`** по прямой ссылке:
    `https://github.com/voroloshka/family-quota-guard/releases/latest/download/install-family-quota-guard.bat`
 2. Запустите его двойным щелчком — он сам скачает свежий `family-quota-guard.zip` с GitHub Releases и распакует плагин.
-3. Введите ваш **логин и пароль** (выдаются администратором в веб-админке `https://family-quota-guard.b14meequotares.workers.dev/`).
-   - Основной сервер (`b14meequotares.workers.dev`) и резервный (`b14meequota.workers.dev`) прописаны автоматически.
+3. Введите ваш **логин и пароль** (выдаются администратором в веб-админке `https://family-quota-guard.bc1aude4mee.workers.dev/`).
+   - Основной сервер (`bc1aude4mee.workers.dev`) и резервный (`b14meequota.workers.dev`) прописаны автоматически.
    - При переезде на выделенную VM плагин переключится на новый адрес сам.
 4. Перезапускать Antigravity не нужно — плагин подхватится со следующего хода.
 
