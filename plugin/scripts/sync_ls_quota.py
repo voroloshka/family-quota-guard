@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Refresh cached Antigravity Language Server endpoint & push live quota snapshot."""
+"""Refresh cached Antigravity Language Server endpoint & push live Google quota snapshot."""
 
 from __future__ import annotations
 
@@ -16,8 +16,8 @@ from shared.client_sync import probe_antigravity_ls, resolve_data_dir, sync_with
 
 def main() -> None:
     data_dir = resolve_data_dir(sys.argv)
-    ls = probe_antigravity_ls(data_dir, force=True, include_weekly="sync", allow_cli_without_ls=True)
-    res = sync_with_server(data_dir, force_ls=False, include_weekly="cached", timeout=8.0)
+    ls = probe_antigravity_ls(data_dir, force=True)
+    res = sync_with_server(data_dir, ls_snapshot=ls, is_turn_sync=False, timeout=8.0)
     print(
         json.dumps(
             {

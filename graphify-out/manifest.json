@@ -1,0 +1,242 @@
+{
+  "cloudflare/deploy-cloudflare.ps1": {
+    "mtime": 1797844693.7951882,
+    "seen": 1797845201.118855,
+    "ast_hash": "8235429ec7471508194070b97267407a",
+    "semantic_hash": "8235429ec7471508194070b97267407a"
+  },
+  "cloudflare/migration_v2.sql": {
+    "mtime": 1797842051.2772582,
+    "seen": 1797842878.415669,
+    "ast_hash": "ba249912c9b501f6dfccfb3a6809f4ed",
+    "semantic_hash": "ba249912c9b501f6dfccfb3a6809f4ed"
+  },
+  "cloudflare/package.json": {
+    "mtime": 1797844657.7570684,
+    "seen": 1797845201.1188743,
+    "ast_hash": "fe6e59f8fec6b42f7473a5c88db1dc36",
+    "semantic_hash": "fe6e59f8fec6b42f7473a5c88db1dc36"
+  },
+  "cloudflare/schema.sql": {
+    "mtime": 1797844295.9704134,
+    "seen": 1797845201.1188772,
+    "ast_hash": "de071f2cd45cfc7dcdab9af0a0198cfa",
+    "semantic_hash": "de071f2cd45cfc7dcdab9af0a0198cfa"
+  },
+  "cloudflare/scripts/sync_web_admin.mjs": {
+    "mtime": 1797842051.2772582,
+    "seen": 1797842878.4156814,
+    "ast_hash": "cd44a65bab8b925edc54ae463a976fc2",
+    "semantic_hash": "cd44a65bab8b925edc54ae463a976fc2"
+  },
+  "cloudflare/src/index.js": {
+    "mtime": 1797844446.8768623,
+    "seen": 1797845201.1188834,
+    "ast_hash": "c441d1308ca61eccd84a3d87c4b7d5c8",
+    "semantic_hash": "c441d1308ca61eccd84a3d87c4b7d5c8"
+  },
+  "cloudflare/src/quota_core.js": {
+    "mtime": 1797844277.4471276,
+    "seen": 1797845201.1188855,
+    "ast_hash": "881b9796b56af4af8d95bd85c5e9ad31",
+    "semantic_hash": "881b9796b56af4af8d95bd85c5e9ad31"
+  },
+  "cloudflare/test/e2e_worker_test.py": {
+    "mtime": 1797845120.7187042,
+    "seen": 1797845201.1188881,
+    "ast_hash": "2e4b82bcef6c1f02cb9cb2cf43df55fc",
+    "semantic_hash": "2e4b82bcef6c1f02cb9cb2cf43df55fc"
+  },
+  "plugin/hooks.json": {
+    "mtime": 1797842051.280898,
+    "seen": 1797842878.4156966,
+    "ast_hash": "e719272d38af31feb6dfad7a645cfb1f",
+    "semantic_hash": "e719272d38af31feb6dfad7a645cfb1f"
+  },
+  "plugin/hooks/quota_hook.py": {
+    "mtime": 1797844503.2306125,
+    "seen": 1797845201.1188939,
+    "ast_hash": "8e100d4064c79af72ebb02765447668a",
+    "semantic_hash": "8e100d4064c79af72ebb02765447668a"
+  },
+  "plugin/install-windows.ps1": {
+    "mtime": 1797844843.7084827,
+    "seen": 1797845201.1188962,
+    "ast_hash": "223311bc61878e6e663fb750d7c5a6e9",
+    "semantic_hash": "223311bc61878e6e663fb750d7c5a6e9"
+  },
+  "plugin/mcp/quota_mcp.py": {
+    "mtime": 1797844585.4847414,
+    "seen": 1797845201.1188984,
+    "ast_hash": "a724987ecaeb8d913a27fd4cabe88416",
+    "semantic_hash": "a724987ecaeb8d913a27fd4cabe88416"
+  },
+  "plugin/mcp_config.json": {
+    "mtime": 1797842051.280898,
+    "seen": 1797842878.4157135,
+    "ast_hash": "961d3d894932c7b25b568e193f34905a",
+    "semantic_hash": "961d3d894932c7b25b568e193f34905a"
+  },
+  "plugin/package-plugin.ps1": {
+    "mtime": 1797844711.6462135,
+    "seen": 1797845201.1189036,
+    "ast_hash": "3a167aaa252ee132d3ce4c39ad865fb5",
+    "semantic_hash": "3a167aaa252ee132d3ce4c39ad865fb5"
+  },
+  "plugin/plugin.json": {
+    "mtime": 1797844657.7690704,
+    "seen": 1797845201.1189058,
+    "ast_hash": "118538f96589dcedc20f9216ea8b25be",
+    "semantic_hash": "118538f96589dcedc20f9216ea8b25be"
+  },
+  "plugin/scripts/sync_ls_quota.py": {
+    "mtime": 1797844503.406643,
+    "seen": 1797845201.1189082,
+    "ast_hash": "2bb142e38e0ac75b9dcad1d087d07b0a",
+    "semantic_hash": "2bb142e38e0ac75b9dcad1d087d07b0a"
+  },
+  "plugin/shared/client_sync.py": {
+    "mtime": 1797844503.2466152,
+    "seen": 1797845201.1189106,
+    "ast_hash": "80bc9c13c61fb1a0c2c8664b25196977",
+    "semantic_hash": "80bc9c13c61fb1a0c2c8664b25196977"
+  },
+  "plugin/shared/quota_core.py": {
+    "mtime": 1797844276.887028,
+    "seen": 1797845201.1189127,
+    "ast_hash": "8fdeda4ba05a4e89180f4c8fae12d823",
+    "semantic_hash": "8fdeda4ba05a4e89180f4c8fae12d823"
+  },
+  "plugin/ui/build.mjs": {
+    "mtime": 1797842051.2850103,
+    "seen": 1797842878.415738,
+    "ast_hash": "b6c7dfc7dc5682b44550e5b7a7390525",
+    "semantic_hash": "b6c7dfc7dc5682b44550e5b7a7390525"
+  },
+  "plugin/ui/package.json": {
+    "mtime": 1797842051.2855806,
+    "seen": 1797842878.4157422,
+    "ast_hash": "8c5839fcf9331c5f75311a7a84a09252",
+    "semantic_hash": "8c5839fcf9331c5f75311a7a84a09252"
+  },
+  "plugin/ui/src/app.js": {
+    "mtime": 1797844585.4967434,
+    "seen": 1797845201.11892,
+    "ast_hash": "406ae2aea5e5e91379e1a9a502d03d5c",
+    "semantic_hash": "406ae2aea5e5e91379e1a9a502d03d5c"
+  },
+  "plugin/ui/src/styles.css": {
+    "mtime": 1797842051.2868624,
+    "seen": 1797842878.41575,
+    "ast_hash": "10a708494f887339ae8a88497f8d7293",
+    "semantic_hash": "10a708494f887339ae8a88497f8d7293"
+  },
+  "server/__init__.py": {
+    "mtime": 1797842051.2874002,
+    "seen": 1797842878.4157534,
+    "ast_hash": "377bc52df6d8ea1048d2981800671624",
+    "semantic_hash": "377bc52df6d8ea1048d2981800671624"
+  },
+  "server/db.py": {
+    "mtime": 1797844446.8968658,
+    "seen": 1797845201.118931,
+    "ast_hash": "51e1e6849a3cdf11163c52e9692b3a99",
+    "semantic_hash": "51e1e6849a3cdf11163c52e9692b3a99"
+  },
+  "server/docker-compose.yml": {
+    "mtime": 1797844657.7410657,
+    "seen": 1797845201.118933,
+    "ast_hash": "881a5adf0363dbddd3bd37a656fc4dc5",
+    "semantic_hash": "881a5adf0363dbddd3bd37a656fc4dc5"
+  },
+  "server/install-linux.sh": {
+    "mtime": 1797845112.3133092,
+    "seen": 1797845201.1189353,
+    "ast_hash": "409da1957b5eb8c10ed665506fa7cd16",
+    "semantic_hash": "409da1957b5eb8c10ed665506fa7cd16"
+  },
+  "server/server.py": {
+    "mtime": 1797844447.2489269,
+    "seen": 1797845201.1189373,
+    "ast_hash": "9a6460ea6e0dcf29de2047c6e183a931",
+    "semantic_hash": "9a6460ea6e0dcf29de2047c6e183a931"
+  },
+  "server/start-server.ps1": {
+    "mtime": 1797842051.2874002,
+    "seen": 1797842878.4157693,
+    "ast_hash": "526a578582e7ed653e80ea63982ab30f",
+    "semantic_hash": "526a578582e7ed653e80ea63982ab30f"
+  },
+  "shared/__init__.py": {
+    "mtime": 1797842051.2874002,
+    "seen": 1797842878.4157717,
+    "ast_hash": "3f8958d33f967ed4134b501065fb7691",
+    "semantic_hash": "3f8958d33f967ed4134b501065fb7691"
+  },
+  "shared/quota_core.py": {
+    "mtime": 1797844276.887028,
+    "seen": 1797845201.118945,
+    "ast_hash": "8fdeda4ba05a4e89180f4c8fae12d823",
+    "semantic_hash": "8fdeda4ba05a4e89180f4c8fae12d823"
+  },
+  "tests/test_all.py": {
+    "mtime": 1797845134.0889225,
+    "seen": 1797845201.118947,
+    "ast_hash": "d3ad1fe198c0748ee65c18823e6b74e3",
+    "semantic_hash": "d3ad1fe198c0748ee65c18823e6b74e3"
+  },
+  "README.md": {
+    "mtime": 1797844713.202477,
+    "seen": 1797845201.1189497,
+    "ast_hash": "62a00318f289988c7d5f5fd468ae5735",
+    "semantic_hash": "62a00318f289988c7d5f5fd468ae5735"
+  },
+  "plugin/QUICKSTART_RU.md": {
+    "mtime": 1797844716.5670466,
+    "seen": 1797845201.118952,
+    "ast_hash": "f73b8f97b24fd3e7eb2fb712bdd5a38a",
+    "semantic_hash": "f73b8f97b24fd3e7eb2fb712bdd5a38a"
+  },
+  "plugin/README.md": {
+    "mtime": 1797844714.966776,
+    "seen": 1797845201.1189542,
+    "ast_hash": "161e79928ff651858e3108f40c64cd07",
+    "semantic_hash": "161e79928ff651858e3108f40c64cd07"
+  },
+  "plugin/rules/AGENTS.md": {
+    "mtime": 1797842051.280898,
+    "seen": 1797842878.4157853,
+    "ast_hash": "1c2b553cd79aaf3b722ed9fbf28d82ac",
+    "semantic_hash": "1c2b553cd79aaf3b722ed9fbf28d82ac"
+  },
+  "plugin/skills/family-quota-guard/SKILL.md": {
+    "mtime": 1797844716.995119,
+    "seen": 1797845201.1189592,
+    "ast_hash": "6da8254e2271c3efc065f2c873262f1e",
+    "semantic_hash": "6da8254e2271c3efc065f2c873262f1e"
+  },
+  "server/web_admin.html": {
+    "mtime": 1797845113.52151,
+    "seen": 1797845201.1189613,
+    "ast_hash": "7399d61c73b74a815b86ae137b91cf6d",
+    "semantic_hash": "7399d61c73b74a815b86ae137b91cf6d"
+  },
+  "cloudflare/deploy-cloudflare.sh": {
+    "mtime": 1797844693.7791855,
+    "seen": 1797845201.118864,
+    "ast_hash": "9e464fa07cebc1213ced485e55ba1b67",
+    "semantic_hash": "9e464fa07cebc1213ced485e55ba1b67"
+  },
+  "scripts/build_release.py": {
+    "mtime": 1797844707.121447,
+    "seen": 1797845201.1189253,
+    "ast_hash": "4ed4ff98d44e0c7f6f5e9b83c594e6e3",
+    "semantic_hash": "4ed4ff98d44e0c7f6f5e9b83c594e6e3"
+  },
+  "plugin/assets/logo.svg": {
+    "mtime": 1797842051.280898,
+    "seen": 1797845201.1189637,
+    "ast_hash": "daad82cc4639e842cd6f89da4a54b4f5",
+    "semantic_hash": "daad82cc4639e842cd6f89da4a54b4f5"
+  }
+}

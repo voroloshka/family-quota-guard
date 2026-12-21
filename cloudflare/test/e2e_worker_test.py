@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end test against real local Cloudflare Worker (wrangler dev --local + D1) and plugin hooks."""
+"""End-to-end test against real local Cloudflare Worker (wrangler dev --local + D1) and Python VM jump."""
 
 from __future__ import annotations
 
@@ -9,15 +9,22 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import Any
 
 CF_DIR = Path(__file__).resolve().parent.parent
 REPO_ROOT = CF_DIR.parent
 PLUGIN_ROOT = REPO_ROOT / "plugin"
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from plugin.shared.client_sync import load_client_config, sync_with_server  # noqa: E402
+from server.server import create_server  # noqa: E402
 
 
 def _free_port() -> int:
@@ -26,17 +33,14 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
-def _http(method: str, url: str, body: dict | None = None, headers: dict | None = None) -> tuple[int, dict]:
+def _http(method: str, url: str, body: dict[str, Any] | None = None, headers: dict[str, str] | None = None) -> tuple[int, dict[str, Any]]:
     data = json.dumps(body).encode("utf-8") if body is not None else None
-    hdrs = {
-        "Content-Type": "application/json",
-        "User-Agent": "FamilyQuotaGuard/1.0",
-    }
+    hdrs = {"Content-Type": "application/json", "User-Agent": "FamilyQuotaGuard/4.0"}
     if headers:
         hdrs.update(headers)
     req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=8.0) as resp:
+        with urllib.request.urlopen(req, timeout=10.0) as resp:
             raw = resp.read().decode("utf-8")
             return resp.status, (json.loads(raw) if raw else {})
     except urllib.error.HTTPError as exc:
@@ -44,16 +48,15 @@ def _http(method: str, url: str, body: dict | None = None, headers: dict | None 
         return exc.code, (json.loads(raw) if raw else {})
 
 
-class TestCloudflareWorkerE2E(unittest.TestCase):
+class TestCloudflareWorkerV4E2E(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.persist_dir = Path(self.tmp.name) / "d1_persist"
         self.persist_dir.mkdir(parents=True)
-        self.admin_token = "fqg_adm_e2e_secret_1234"
+        self.admin_token = "fqg_adm_e2e_v4_secret"
         self.port = _free_port()
         self.base = f"http://127.0.0.1:{self.port}"
 
-        # 1. Apply schema.sql to local D1
         mig = subprocess.run(
             f'npx wrangler d1 execute family-quota-guard-db --local --file=schema.sql --persist-to "{self.persist_dir}"',
             cwd=str(CF_DIR),
@@ -66,7 +69,6 @@ class TestCloudflareWorkerE2E(unittest.TestCase):
         if mig.returncode != 0:
             raise RuntimeError(f"D1 local migration failed:\n{mig.stdout}\n{mig.stderr}")
 
-        # 2. Start wrangler dev --local
         self.proc = subprocess.Popen(
             f'npx wrangler dev --local --port {self.port} --persist-to "{self.persist_dir}" --var QUOTA_ADMIN_TOKEN:{self.admin_token}',
             cwd=str(CF_DIR),
@@ -78,8 +80,7 @@ class TestCloudflareWorkerE2E(unittest.TestCase):
             errors="replace",
         )
 
-        # Wait for /healthz
-        deadline = time.time() + 25.0
+        deadline = time.time() + 30.0
         ready = False
         while time.time() < deadline:
             try:
@@ -94,15 +95,15 @@ class TestCloudflareWorkerE2E(unittest.TestCase):
                 raise RuntimeError(f"wrangler dev exited early:\n{out}")
             time.sleep(0.4)
         if not ready:
-            raise TimeoutError("wrangler dev --local did not become ready within 25s")
+            out = ""
+            if self.proc.poll() is not None and self.proc.stdout:
+                out = self.proc.stdout.read()
+            raise TimeoutError(f"wrangler dev --local did not become ready within 30s\n{out}")
 
     def tearDown(self) -> None:
         if getattr(self, "proc", None) is not None and self.proc.poll() is None:
             if os.name == "nt":
-                subprocess.run(
-                    ["taskkill", "/F", "/T", "/PID", str(self.proc.pid)],
-                    capture_output=True,
-                )
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(self.proc.pid)], capture_output=True)
             else:
                 self.proc.terminate()
             try:
@@ -112,210 +113,164 @@ class TestCloudflareWorkerE2E(unittest.TestCase):
             time.sleep(0.3)
         self.tmp.cleanup()
 
-    def test_full_worker_and_plugin_hooks_e2e(self) -> None:
-        # 1. Healthz & Web Admin HTML
-        c, h = _http("GET", f"{self.base}/healthz")
-        self.assertEqual(c, 200)
-        self.assertEqual(h["runtime"], "cloudflare-workers")
+    def test_worker_v4_auth_quota_and_vm_jump_e2e(self) -> None:
+        # 1. Health endpoints (zero D1 reads) & Web Admin HTML
+        for ep in ("/healthz", "/api/v1/health"):
+            c, h = _http("GET", f"{self.base}{ep}")
+            self.assertEqual(c, 200)
+            self.assertEqual(h["runtime"], "cloudflare-workers")
+            self.assertEqual(h["version"], "4.0.0")
 
-        req = urllib.request.Request(f"{self.base}/", headers={"User-Agent": "FamilyQuotaGuard/1.0"})
+        req = urllib.request.Request(f"{self.base}/", headers={"User-Agent": "FamilyQuotaGuard/4.0"})
         with urllib.request.urlopen(req, timeout=5) as r:
             self.assertEqual(r.status, 200)
             self.assertIn("Family Quota Guard", r.read().decode("utf-8"))
 
-        # 2. Auth guards
-        c, _ = _http("GET", f"{self.base}/api/v1/admin/overview")
-        self.assertEqual(c, 401)
-        c, _ = _http("GET", f"{self.base}/api/v1/client/status")
-        self.assertEqual(c, 401)
-
-        # 3. Bootstrap admin account
-        c, boot = _http(
-            "POST",
-            f"{self.base}/api/v1/admin/bootstrap",
-            {},
-            headers={"X-Admin-Token": self.admin_token},
-        )
+        # 2. First-time setup (login + password) & login parity
+        c, st = _http("GET", f"{self.base}/api/v1/auth/status")
         self.assertEqual(c, 200)
-        self.assertTrue(boot["created"])
-        adm_acct_tok = boot["adminAccountToken"]
+        self.assertTrue(st["needsAdminSetup"])
 
-        # 4. Create family member (default 50% Ultra 5x, hard_block)
+        c, setup = _http(
+            "POST",
+            f"{self.base}/api/v1/auth/setup",
+            {"login": "admin", "password": "CfAdminPassword1!", "setupToken": self.admin_token},
+        )
+        self.assertEqual(c, 200, setup)
+        adm_tok = setup["sessionToken"]
+
+        c, adm_login = _http("POST", f"{self.base}/api/v1/auth/login", {"login": "admin", "password": "CfAdminPassword1!"})
+        self.assertEqual(c, 200)
+        self.assertEqual(adm_login["sessionToken"], adm_tok)
+
+        # Create dellsin with login + password
         c, created = _http(
             "POST",
             f"{self.base}/api/v1/admin/accounts",
-            {"displayName": "Sister"},
-            headers={"X-Admin-Token": self.admin_token},
+            {"displayName": "DELLSIN", "login": "dellsin", "password": "CfDellsinPassword1!", "gemini5hPct": 50.0, "gemini7dPct": 50.0},
+            headers={"X-Admin-Token": adm_tok},
         )
-        self.assertEqual(c, 201)
-        sis_tok = created["accountToken"]
-        self.assertEqual(created["account"]["gemini5hPct"], 50.0)
-        self.assertEqual(created["account"]["enforcementMode"], "hard_block")
+        self.assertEqual(c, 201, created)
+        dell_id = created["account"]["id"]
 
-        # 5. Client check with 50.0 Gemini units -> block (>48.0u)
-        ev = {
-            "event_id": "cf_ev_1",
-            "conv_id": "c1",
-            "ts": time.time() - 10,
-            "raw_model": "gemini-4-neon",
-            "model_label": "Gemini 4 Neon",
-            "bucket": "gemini",
-            "input_tokens": 1000000,
-            "cache_read_tokens": 0,
-            "output_tokens": 4800000,
-            "quota_units": 50.0,
-        }
-        c, chk = _http(
-            "POST",
-            f"{self.base}/api/v1/client/check",
-            {"events": [ev], "modelName": "gemini-4-neon", "hostname": "PC-SIS", "deviceId": "dev_sis_1"},
-            headers={"X-Account-Token": sis_tok},
-        )
+        c, d_login = _http("POST", f"{self.base}/api/v1/auth/login", {"login": "dellsin", "password": "CfDellsinPassword1!"})
         self.assertEqual(c, 200)
-        self.assertEqual(chk["decision"]["action"], "block")
+        dell_tok = d_login["sessionToken"]
 
-        # Idempotent duplicate & second device on same account
-        c, chk2 = _http(
-            "POST",
-            f"{self.base}/api/v1/client/check",
-            {"events": [ev], "modelName": "gemini-4-neon", "hostname": "PC-SIS-2", "deviceId": "dev_sis_2"},
-            headers={"X-Account-Token": sis_tok},
-        )
-        self.assertEqual(chk2["account"]["gemini"]["session5h"]["usedUnits"], 50.0)
-        self.assertEqual(chk2["account"]["deviceCount"], 2)
+        # 3. Direct Google 4-window sync & delta attribution
+        now_ts = time.time()
+        r5 = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_ts + 4 * 3600))
+        r7 = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_ts + 5 * 86400))
 
-        # Admin account independent at 0.0 units, familyUsedUnits == 50.0
-        c, adm_chk = _http(
-            "POST",
-            f"{self.base}/api/v1/client/check",
-            {"events": [], "modelName": "gemini-4-neon"},
-            headers={"X-Account-Token": adm_acct_tok},
-        )
-        self.assertEqual(c, 200)
-        self.assertEqual(adm_chk["decision"]["action"], "allow")
-        self.assertEqual(adm_chk["account"]["gemini"]["session5h"]["usedUnits"], 0.0)
-        self.assertEqual(adm_chk["account"]["gemini"]["session5h"]["familyUsedUnits"], 50.0)
-
-        # Disable dev_sis_2 -> blocks dev_sis_2 specifically
+        # Baseline 10% used (0.90 rem)
         c, _ = _http(
-            "PATCH",
-            f"{self.base}/api/v1/admin/accounts/{created['account']['id']}/devices/dev_sis_2",
-            {"enabled": False},
-            headers={"X-Admin-Token": self.admin_token},
-        )
-        self.assertEqual(c, 200)
-        c, d2_chk = _http(
             "POST",
-            f"{self.base}/api/v1/client/check",
-            {"events": [], "modelName": "gemini-4-neon", "deviceId": "dev_sis_2"},
-            headers={"X-Account-Token": sis_tok},
-        )
-        self.assertEqual(d2_chk["decision"]["thresholdBucket"], "device_disabled")
-
-        # 6. Calibrate manual + usageText (40% used = 50.0u -> limit5h = 125.0u)
-        c, cal = _http(
-            "POST",
-            f"{self.base}/api/v1/admin/calibrate",
-            {"bucket": "gemini", "remaining5hPct": 60.0},
-            headers={"X-Admin-Token": self.admin_token},
-        )
-        self.assertEqual(c, 200)
-        self.assertEqual(cal["subscription"]["gemini"]["limit5h"], 125.0)
-
-        c, cal_txt = _http(
-            "POST",
-            f"{self.base}/api/v1/admin/calibrate",
-            {"usageText": "Gemini: 60% remaining (resets in 3h 30m)", "parseOnly": True},
-            headers={"X-Admin-Token": self.admin_token},
-        )
-        self.assertEqual(c, 200)
-        self.assertEqual(cal_txt["parsed"]["gemini"]["rem5hPct"], 60.0)
-        self.assertEqual(cal_txt["parsed"]["gemini"]["reset5hSec"], 3 * 3600 + 30 * 60)
-
-        # 7. Admin PIN auth
-        c, _ = _http(
-            "PATCH",
-            f"{self.base}/api/v1/admin/subscription",
-            {"newAdminPin": "7788"},
-            headers={"X-Admin-Token": self.admin_token},
-        )
-        self.assertEqual(c, 200)
-        c, _ = _http("POST", f"{self.base}/api/v1/admin/verify", {}, headers={"X-Admin-Token": "7788"})
-        self.assertEqual(c, 200)
-
-        # 8. Real plugin hooks talking to local Cloudflare Worker
-        pdata = Path(self.tmp.name) / "pdata"
-        pdata.mkdir(parents=True)
-        (pdata / "client-config.json").write_text(
-            json.dumps({"serverUrl": self.base, "accountToken": sis_tok, "offlineBehavior": "use_cache"}),
-            encoding="utf-8",
-        )
-        env = dict(os.environ)
-        env["HOME"] = str(self.tmp.name)
-        env["USERPROFILE"] = str(self.tmp.name)
-        env["PLUGIN_ROOT"] = str(PLUGIN_ROOT)
-        env["PLUGIN_DATA"] = str(pdata)
-        env.pop("ANTIGRAVITY_LS_ADDRESS", None)
-        env.pop("ANTIGRAVITY_CSRF_TOKEN", None)
-        env["FQG_DISABLE_LS"] = "1"
-
-        # Sister has 50.0 / 62.5 = 80% -> warn!
-        p_warn = subprocess.run(
-            [sys.executable, str(PLUGIN_ROOT / "hooks" / "quota_hook.py"), "pre_invocation"],
-            input=json.dumps({"conversationId": "conv-cf-1", "modelName": "gemini-4-neon"}),
-            text=True,
-            capture_output=True,
-            env=env,
-            encoding="utf-8",
-        )
-        self.assertEqual(p_warn.returncode, 0)
-        out_warn = json.loads(p_warn.stdout)
-        self.assertIn("injectSteps", out_warn)
-        self.assertNotIn("terminationBehavior", out_warn)
-
-        # 9. LS auto-calibration + 5h/7d planPct + MCP resetCalibration
-        reset_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 4 * 3600))
-        c, cal_ls = _http(
-            "POST",
-            f"{self.base}/api/v1/admin/calibrate",
+            f"{self.base}/api/v1/client/sync",
             {
+                "deviceId": "cf_adm_1",
                 "lsSnapshot": {
                     "googleEmail": "owner@gmail.com",
-                    "buckets": {"gemini": {"remainingFraction": 0.60, "resetTime": reset_iso}},
-                }
+                    "buckets": {"gemini": {"5h": {"remainingFraction": 0.90, "resetTime": r5}, "7d": {"remainingFraction": 0.85, "resetTime": r7}}},
+                },
             },
-            headers={"X-Admin-Token": self.admin_token},
+            headers={"X-Account-Token": adm_tok},
         )
         self.assertEqual(c, 200)
-        sis_ov = next(a for a in cal_ls["overview"]["accounts"] if a["id"] == created["account"]["id"])
-        self.assertEqual(sis_ov["gemini"]["session5h"]["quotaSource"], "google_ls")
-        self.assertEqual(sis_ov["gemini"]["session5h"]["planPct"], 40.0)
-        self.assertGreater(sis_ov["gemini"]["weekly7d"]["planPct"], 0.0)
 
-        (pdata / "client-config.json").write_text(
-            json.dumps({"serverUrl": self.base, "accountToken": sis_tok, "adminToken": self.admin_token}),
-            encoding="utf-8",
-        )
-        req_line = json.dumps(
+        # dellsin spends 14% 5h + 4% 7d
+        c, sres = _http(
+            "POST",
+            f"{self.base}/api/v1/client/sync",
             {
-                "jsonrpc": "2.0",
-                "id": 99,
-                "method": "tools/call",
-                "params": {"name": "calibrate_quota", "arguments": {"resetCalibration": True}},
-            }
-        ) + "\n"
-        pmcp = subprocess.run(
-            [sys.executable, "-u", str(PLUGIN_ROOT / "mcp" / "quota_mcp.py"), f"--data-dir={pdata}"],
-            input=req_line,
-            text=True,
-            capture_output=True,
-            env=env,
-            encoding="utf-8",
+                "deviceId": "cf_dell_1",
+                "hostname": "PC-DELLSIN",
+                "modelName": "gemini-4-neon",
+                "isTurnSync": True,
+                "clientDeltas": {"gemini": {"5h": 14.0, "7d": 4.0}},
+                "clientPreTs": now_ts,
+                "lsSnapshot": {
+                    "googleEmail": "owner@gmail.com",
+                    "buckets": {"gemini": {"5h": {"remainingFraction": 0.76, "resetTime": r5}, "7d": {"remainingFraction": 0.81, "resetTime": r7}}},
+                },
+            },
+            headers={"X-Account-Token": dell_tok},
         )
-        self.assertEqual(pmcp.returncode, 0)
-        mcp_res = json.loads(pmcp.stdout.strip())
-        self.assertTrue(mcp_res["result"]["structuredContent"]["ok"])
-        self.assertEqual(mcp_res["result"]["structuredContent"]["subscription"]["gemini"]["limit5h"], 96.0)
+        self.assertEqual(c, 200)
+        self.assertAlmostEqual(sres["account"]["gemini"]["session5h"]["planPct"], 14.0, delta=0.2)
+        self.assertAlmostEqual(sres["account"]["gemini"]["weekly7d"]["planPct"], 4.0, delta=0.2)
+
+        # 4. Cloudflare Worker -> Python VM instant jump E2E!
+        c, b_resp = _http("GET", f"{self.base}/api/v1/admin/state-bundle", headers={"X-Admin-Token": adm_tok})
+        self.assertEqual(c, 200)
+        bundle = b_resp["bundle"]
+        self.assertEqual(bundle["version"], "4.0.0")
+
+        vm_dir = Path(self.tmp.name) / "vm_data"
+        vm_srv = create_server("127.0.0.1", 0, vm_dir)
+        vm_url = f"http://127.0.0.1:{vm_srv.server_address[1]}"
+        threading.Thread(target=vm_srv.serve_forever, daemon=True).start()
+        try:
+            # Import bundle into Python VM directly (matching install-linux.sh --import-from)
+            imported = vm_srv.db.import_state_bundle(bundle, apply_cluster=False)
+            self.assertEqual(imported, 2)
+
+            # Verify identical PBKDF2 login & deterministic session tokens on Python VM!
+            c, vm_adm_login = _http("POST", f"{vm_url}/api/v1/auth/login", {"login": "admin", "password": "CfAdminPassword1!"})
+            self.assertEqual(c, 200, vm_adm_login)
+            self.assertEqual(vm_adm_login["sessionToken"], adm_tok)
+
+            c, vm_dell_login = _http("POST", f"{vm_url}/api/v1/auth/login", {"login": "dellsin", "password": "CfDellsinPassword1!"})
+            self.assertEqual(c, 200, vm_dell_login)
+            self.assertEqual(vm_dell_login["sessionToken"], dell_tok)
+            self.assertAlmostEqual(vm_dell_login["account"]["gemini"]["session5h"]["planPct"], 14.0, delta=0.2)
+            self.assertAlmostEqual(vm_dell_login["account"]["gemini"]["weekly7d"]["planPct"], 4.0, delta=0.2)
+
+            # Also verify pull-from-server (Worker -> Python VM HTTP pull)
+            vm_dir2 = Path(self.tmp.name) / "vm_data2"
+            vm_srv2 = create_server("127.0.0.1", 0, vm_dir2)
+            vm_url2 = f"http://127.0.0.1:{vm_srv2.server_address[1]}"
+            threading.Thread(target=vm_srv2.serve_forever, daemon=True).start()
+            try:
+                _http("POST", f"{vm_url2}/api/v1/auth/setup", {"login": "tmp", "password": "TmpPassword1!"})
+                _, tmp_l = _http("POST", f"{vm_url2}/api/v1/auth/login", {"login": "tmp", "password": "TmpPassword1!"})
+                c, pr = _http(
+                    "POST",
+                    f"{vm_url2}/api/v1/admin/pull-from-server",
+                    {"sourceServerUrl": self.base, "login": "admin", "password": "CfAdminPassword1!"},
+                    headers={"X-Admin-Token": tmp_l["sessionToken"]},
+                )
+                self.assertEqual(c, 200, pr)
+                self.assertEqual(pr["importedAccounts"], 2)
+            finally:
+                vm_srv2.shutdown()
+                vm_srv2.server_close()
+                vm_srv2.db.close()
+
+            # Set redirectServerUrl on Cloudflare Worker -> client auto-switches to Python VM!
+            c, _ = _http(
+                "PATCH",
+                f"{self.base}/api/v1/admin/cluster",
+                {"redirectServerUrl": vm_url},
+                headers={"X-Admin-Token": adm_tok},
+            )
+            self.assertEqual(c, 200)
+
+            pdata = Path(self.tmp.name) / "pdata_cf_jump"
+            pdata.mkdir(parents=True)
+            (pdata / "client-config.json").write_text(
+                json.dumps({"serverUrl": self.base, "login": "dellsin", "accountToken": dell_tok, "offlineBehavior": "use_cache"}),
+                encoding="utf-8",
+            )
+            sync_out = sync_with_server(pdata, model_name="gemini-4-neon", timeout=5.0)
+            self.assertTrue(sync_out.get("online"), sync_out)
+            cfg_after = load_client_config(pdata)
+            self.assertEqual(cfg_after["serverUrl"], vm_url)
+            self.assertAlmostEqual(sync_out["account"]["gemini"]["session5h"]["planPct"], 14.0, delta=0.2)
+            self.assertEqual(dell_id, sync_out["account"]["id"])
+        finally:
+            vm_srv.shutdown()
+            vm_srv.server_close()
+            vm_srv.db.close()
 
 
 if __name__ == "__main__":

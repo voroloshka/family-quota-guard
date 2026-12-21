@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Comprehensive test suite for Family Quota Guard."""
+"""Comprehensive v4.0 test suite for Family Quota Guard."""
 
 from __future__ import annotations
 
@@ -13,36 +13,44 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PLUGIN_ROOT = REPO_ROOT / "plugin"
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from plugin.shared.client_sync import (  # noqa: E402
+    compute_ls_deltas,
+    load_client_config,
+    parse_quota_summary,
+    probe_antigravity_ls,
+    sync_with_server,
+)
 from server.db import QuotaDatabase  # noqa: E402
 from server.server import create_server  # noqa: E402
 from shared.quota_core import (  # noqa: E402
-    SUBSCRIPTION_PRESETS,
-    apply_smart_calibration,
     classify_bucket,
-    estimate_quota_units,
+    clean_reset_iso,
+    compute_google_sync_deltas,
     evaluate_policy,
+    is_cycle_expired,
     is_heavy_model,
     parse_usage_text,
-    scan_transcripts_incremental,
     utc_iso,
 )
 
 
-def _http(method: str, url: str, body: dict | None = None, headers: dict | None = None) -> tuple[int, dict]:
+def _http(method: str, url: str, body: dict[str, Any] | None = None, headers: dict[str, str] | None = None) -> tuple[int, dict[str, Any]]:
     data = json.dumps(body).encode("utf-8") if body is not None else None
-    hdrs = {"Content-Type": "application/json"}
+    hdrs = {"Content-Type": "application/json", "User-Agent": "FamilyQuotaGuard/4.0"}
     if headers:
         hdrs.update(headers)
     req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=5.0) as resp:
+        with urllib.request.urlopen(req, timeout=8.0) as resp:
             raw = resp.read().decode("utf-8")
             return resp.status, (json.loads(raw) if raw else {})
     except urllib.error.HTTPError as exc:
@@ -50,100 +58,110 @@ def _http(method: str, url: str, body: dict | None = None, headers: dict | None 
         return exc.code, (json.loads(raw) if raw else {})
 
 
-class TestQuotaCore(unittest.TestCase):
-    def test_bucket_and_heavy_classification(self) -> None:
+def _make_mock_ls(state: dict[str, Any], *, use_summary: bool = True, snake_case: bool = False):
+    class MockLSHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or "0")
+            _ = self.rfile.read(length) if length else b""
+            if self.path.endswith("/GetUserStatus"):
+                rem_g = state.get("gemini5h", 0.90)
+                reset_g = state.get("gemini5hReset", utc_iso(time.time() + 4 * 3600))
+                rem_c = state.get("claude5h", 1.0)
+                reset_c = state.get("claude5hReset", utc_iso(time.time() + 4 * 3600))
+                g_qi: dict[str, Any] = {"resetTime": reset_g}
+                if rem_g > 0.0:
+                    g_qi["remainingFraction"] = rem_g
+                c_qi: dict[str, Any] = {"resetTime": reset_c}
+                if rem_c > 0.0:
+                    c_qi["remainingFraction"] = rem_c
+                payload: dict[str, Any] = {
+                    "userStatus": {
+                        "email": state.get("email", "owner@gmail.com"),
+                        "userTier": {"id": "g1-ultra-lite-tier", "name": "Google AI Ultra"},
+                        "cascadeModelConfigData": {
+                            "clientModelConfigs": [
+                                {"label": "Gemini 4 Neon (Medium)", "quotaInfo": g_qi},
+                                {"label": "Claude Opus 5.5", "quotaInfo": c_qi},
+                            ]
+                        },
+                    }
+                }
+            elif self.path.endswith("/RetrieveUserQuotaSummary") and use_summary:
+                g5 = state.get("gemini5h", 0.90)
+                g7 = state.get("gemini7d", 0.80)
+                c5 = state.get("claude5h", 1.0)
+                c7 = state.get("claude7d", 0.95)
+                r5 = state.get("gemini5hReset", utc_iso(time.time() + 4 * 3600))
+                r7 = state.get("gemini7dReset", utc_iso(time.time() + 5 * 86400))
+                rc5 = state.get("claude5hReset", utc_iso(time.time() + 4 * 3600))
+                rc7 = state.get("claude7dReset", utc_iso(time.time() + 5 * 86400))
+
+                def b(bid: str, win: str, rem: float, rst: str) -> dict[str, Any]:
+                    if snake_case:
+                        obj: dict[str, Any] = {"id": bid, "window": win, "reset_time": rst}
+                        if rem > 0.0:
+                            obj["remaining_fraction"] = rem
+                        return obj
+                    obj = {"id": bid, "window": win, "resetTime": rst}
+                    if rem > 0.0:
+                        obj["remainingFraction"] = rem
+                    return obj
+
+                payload = {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                b("gemini-5h", "5h", g5, r5),
+                                b("gemini-weekly", "weekly", g7, r7),
+                            ],
+                        },
+                        {
+                            "name": "Claude and GPT models",
+                            "buckets": [
+                                b("3p-5h", "5h", c5, rc5),
+                                b("3p-weekly", "weekly", c7, rc7),
+                            ],
+                        },
+                    ]
+                }
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+    srv = HTTPServer(("127.0.0.1", 0), MockLSHandler)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    return srv, srv.server_address[1], th
+
+
+class TestQuotaCoreV4(unittest.TestCase):
+    def test_bucket_heavy_and_helpers(self) -> None:
         self.assertEqual(classify_bucket("gemini-4-neon"), "gemini")
         self.assertEqual(classify_bucket("claude-opus-5.5"), "claudeGpt")
         self.assertEqual(classify_bucket("gpt-4o"), "claudeGpt")
-
         self.assertTrue(is_heavy_model("gemini-4-neon"))
         self.assertTrue(is_heavy_model("claude-sonnet-5.5"))
-        self.assertFalse(is_heavy_model("gemini-4-hydrogen"))
         self.assertFalse(is_heavy_model("gemini-flash"))
         self.assertFalse(is_heavy_model("flash_lite"))
 
-    def test_ultra_5x_50_percent_and_enforcement_modes(self) -> None:
-        ultra = SUBSCRIPTION_PRESETS["ultra_5x"]
-        self.assertEqual(ultra["limit5h"], 96.0)
-        self.assertEqual(ultra["limit7d"], 320.0)
+        self.assertEqual(clean_reset_iso("1970-01-01T00:00:00Z"), "")
+        self.assertTrue(clean_reset_iso("2026-12-25T10:00:00Z"))
+        self.assertTrue(is_cycle_expired("2020-01-01T00:00:00Z"))
+        self.assertFalse(is_cycle_expired(utc_iso(time.time() + 3600)))
 
-        base_status = {
-            "id": "member1",
-            "displayName": "Member 1",
-            "enabled": True,
-            "enforcementMode": "hard_block",
-            "warnPct1": 80.0,
-            "warnPct2": 95.0,
-            "gemini": {
-                "session5h": {"personalPct": 100.5, "planPct": 50.25, "sharePct": 50.0, "resetInSec": 3600},
-                "weekly7d": {"personalPct": 25.0, "planPct": 12.5, "sharePct": 50.0, "resetInSec": 86400},
-            },
-            "claudeGpt": {
-                "session5h": {"personalPct": 85.0, "planPct": 42.5, "sharePct": 50.0, "resetInSec": 3600},
-                "weekly7d": {"personalPct": 10.0, "planPct": 5.0, "sharePct": 50.0, "resetInSec": 86400},
-            },
-        }
-
-        # hard_block blocks even light model when >= 100%
-        d1 = evaluate_policy(base_status, "gemini-flash")
-        self.assertEqual(d1["action"], "block")
-
-        # heavy_only_block allows light model, blocks heavy model
-        base_status["enforcementMode"] = "heavy_only_block"
-        d2_light = evaluate_policy(base_status, "gemini-flash")
-        self.assertEqual(d2_light["action"], "warn")
-        d2_heavy = evaluate_policy(base_status, "gemini-4-neon")
-        self.assertEqual(d2_heavy["action"], "block")
-
-        # warn_only warns even on heavy model
-        base_status["enforcementMode"] = "warn_only"
-        d3 = evaluate_policy(base_status, "gemini-4-neon")
-        self.assertEqual(d3["action"], "warn")
-
-        # warning threshold 85% -> warn on claudeGpt
-        d4 = evaluate_policy(base_status, "claude-opus-5.5")
-        self.assertEqual(d4["action"], "warn")
-        self.assertEqual(d4["thresholdBucket"], "w1")
-
-    def test_incremental_transcript_scanner(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            bdir = Path(td) / "brain"
-            logs = bdir / "conv-abc" / ".system_generated" / "logs"
-            logs.mkdir(parents=True)
-            tpath = logs / "transcript.jsonl"
-            now_iso = utc_iso()
-            row1 = {
-                "model": "gemini-4-neon",
-                "input_tokens": 100000,
-                "cache_read_tokens": 50000,
-                "output_tokens": 10000,
-                "created_at": now_iso,
-            }
-            tpath.write_text(json.dumps(row1) + "\n", encoding="utf-8")
-
-            evs1, state1 = scan_transcripts_incremental({}, [bdir])
-            self.assertEqual(len(evs1), 1)
-            self.assertEqual(evs1[0]["bucket"], "gemini")
-
-            # Second scan with no changes -> 0 events
-            evs2, state2 = scan_transcripts_incremental(state1, [bdir])
-            self.assertEqual(len(evs2), 0)
-
-            # Append second row -> only 1 new event
-            row2 = {
-                "model": "claude-opus-5.5",
-                "input_tokens": 50000,
-                "cache_read_tokens": 0,
-                "output_tokens": 5000,
-                "created_at": now_iso,
-            }
-            with tpath.open("a", encoding="utf-8") as f:
-                f.write(json.dumps(row2) + "\n")
-            evs3, _ = scan_transcripts_incremental(state2, [bdir])
-            self.assertEqual(len(evs3), 1)
-            self.assertEqual(evs3[0]["bucket"], "claudeGpt")
-
-    def test_usage_parser(self) -> None:
+    def test_usage_text_parser(self) -> None:
         sample = """
         Gemini Models:
           5h session: 72% remaining (resets in 3h 40m)
@@ -159,32 +177,111 @@ class TestQuotaCore(unittest.TestCase):
         self.assertEqual(parsed["claudeGpt"]["rem5hPct"], 85.0)
         self.assertEqual(parsed["claudeGpt"]["reset5hSec"], 3600 + 20 * 60)
 
-    def test_smart_delta_and_noise_calibration(self) -> None:
-        b_sub = {"limit5h": 47.6, "limit7d": 247.1}
-        cycle_iso = "2026-12-11T10:00:00Z"
-        now = time.time()
+    def test_policy_enforcement_modes_and_google_exhaustion(self) -> None:
+        base = {
+            "id": "dellsin",
+            "displayName": "DELLSIN",
+            "enabled": True,
+            "enforcementMode": "hard_block",
+            "warnPct1": 80.0,
+            "warnPct2": 95.0,
+            "blockHeavySubagents": True,
+            "gemini": {
+                "session5h": {"personalPct": 102.0, "planPct": 51.0, "sharePct": 50.0, "familyPct": 51.0, "resetInSec": 3600},
+                "weekly7d": {"personalPct": 20.0, "planPct": 10.0, "sharePct": 50.0, "familyPct": 10.0, "resetInSec": 86400},
+            },
+            "claudeGpt": {
+                "session5h": {"personalPct": 85.0, "planPct": 42.5, "sharePct": 50.0, "familyPct": 42.5, "resetInSec": 3600},
+                "weekly7d": {"personalPct": 10.0, "planPct": 5.0, "sharePct": 50.0, "familyPct": 5.0, "resetInSec": 86400},
+            },
+        }
+        self.assertEqual(evaluate_policy(base, "gemini-flash")["action"], "block")
+        base["enforcementMode"] = "heavy_only_block"
+        self.assertEqual(evaluate_policy(base, "gemini-flash")["action"], "warn")
+        self.assertEqual(evaluate_policy(base, "gemini-4-neon")["action"], "block")
+        base["enforcementMode"] = "warn_only"
+        self.assertEqual(evaluate_policy(base, "gemini-4-neon")["action"], "warn")
+        self.assertEqual(evaluate_policy(base, "claude-opus-5.5")["thresholdBucket"], "w1")
 
-        # 1. Tiny-usage noise (98% remaining -> 2% used < 5%): aligns baseline without corrupting limit5h
-        r_noise = apply_smart_calibration(b_sub, "5h", 0.2, cycle_iso, 98.0, now)
-        self.assertFalse(r_noise["updatedCapacity"])
-        self.assertEqual(b_sub["limit5h"], 47.6)
-        self.assertGreater(r_noise["baselineOffset"], 0.0)
+        # Google pool 100% exhausted blocks under hard_block and warns under warn_only
+        exhausted = json.loads(json.dumps(base))
+        exhausted["enforcementMode"] = "hard_block"
+        exhausted["gemini"]["session5h"]["quotaSource"] = "google_ls"
+        exhausted["gemini"]["session5h"]["familyRemainingPct"] = 0.0
+        exhausted["gemini"]["session5h"]["familyPct"] = 100.0
+        exhausted["gemini"]["session5h"]["personalPct"] = 40.0
+        self.assertEqual(evaluate_policy(exhausted, "gemini-flash")["action"], "block")
+        exhausted["enforcementMode"] = "warn_only"
+        self.assertEqual(evaluate_policy(exhausted, "gemini-flash")["action"], "warn")
 
-        # 2. Delta calibration with untracked prior usage:
-        # Obs 1: 10.0 tracked units, real remaining = 65%
-        b_sub2 = {"limit5h": 47.6, "limit7d": 247.1}
-        apply_smart_calibration(b_sub2, "5h", 10.0, cycle_iso, 65.0, now - 1800)
-        # Obs 2: 24.3 tracked units (+14.3u), real remaining = 35% (-30%) -> implied = 14.3 / 0.30 = 47.667
-        r_delta = apply_smart_calibration(b_sub2, "5h", 24.3, cycle_iso, 35.0, now)
-        self.assertEqual(r_delta["method"], "delta")
-        self.assertTrue(r_delta["updatedCapacity"])
-        self.assertAlmostEqual(r_delta["impliedLimit"], 47.667, places=2)
-        # Baseline offset aligns total effective usage to 65% of newLimit
-        eff_used = 24.3 + r_delta["baselineOffset"]
-        self.assertAlmostEqual((eff_used / b_sub2["limit5h"]) * 100.0, 65.0, delta=0.5)
+    def test_google_sync_deltas_and_foreign_email(self) -> None:
+        now_ts = time.time()
+        r5 = utc_iso(now_ts + 4 * 3600)
+        r7 = utc_iso(now_ts + 5 * 86400)
+        sub = {"primaryGoogleEmail": "", "gemini": {}, "claudeGpt": {}}
+
+        snap1 = {
+            "googleEmail": "owner@gmail.com",
+            "buckets": {
+                "gemini": {
+                    "5h": {"remainingFraction": 0.90, "resetTime": r5},
+                    "7d": {"remainingFraction": 0.80, "resetTime": r7},
+                }
+            },
+        }
+        res1 = compute_google_sync_deltas(sub, snap1, "admin", True, now_ts=now_ts)
+        self.assertTrue(res1["applied"])
+        self.assertTrue(all(d["deltaPlanPct"] == 0.0 for d in res1["deltas"]))
+        self.assertEqual(sub["gemini"]["initialBaseline5hPct"], 10.0)
+
+        # Foreign email ignored
+        res_foreign = compute_google_sync_deltas(
+            sub,
+            {"googleEmail": "other@gmail.com", "buckets": {"gemini": {"5h": {"remainingFraction": 0.2, "resetTime": r5}}}},
+            "dellsin",
+            False,
+            now_ts=now_ts + 5,
+        )
+        self.assertFalse(res_foreign["applied"])
+        self.assertEqual(res_foreign["ignored"], "non_primary_email")
+
+        # Active turn drops remaining 0.90 -> 0.84 (+6.0% delta attributed to dellsin)
+        snap2 = {
+            "googleEmail": "owner@gmail.com",
+            "buckets": {
+                "gemini": {
+                    "5h": {"remainingFraction": 0.84, "resetTime": r5},
+                    "7d": {"remainingFraction": 0.78, "resetTime": r7},
+                }
+            },
+        }
+        res2 = compute_google_sync_deltas(
+            sub,
+            snap2,
+            "dellsin",
+            False,
+            client_deltas={"gemini": {"5h": 6.0, "7d": 2.0}},
+            client_pre_ts=now_ts + 1,
+            is_turn_sync=True,
+            active_bucket="gemini",
+            now_ts=now_ts + 10,
+        )
+        self.assertTrue(res2["applied"])
+        by_win = {d["window"]: d["deltaPlanPct"] for d in res2["deltas"]}
+        self.assertAlmostEqual(by_win["5h"], 6.0, places=2)
+        self.assertAlmostEqual(by_win["7d"], 2.0, places=2)
+
+        # Cycle reset detected when resetIso shifts past old window
+        r5_new = utc_iso(now_ts + 9 * 3600)
+        snap3 = {
+            "googleEmail": "owner@gmail.com",
+            "buckets": {"gemini": {"5h": {"remainingFraction": 1.0, "resetTime": r5_new}}},
+        }
+        res3 = compute_google_sync_deltas(sub, snap3, "dellsin", False, now_ts=now_ts + 20)
+        self.assertTrue(any(w[0] == "gemini" and w[1] == "5h" for w in res3["resetWindows"]))
 
 
-class TestServerAndHooksAndMcp(unittest.TestCase):
+class TestServerHooksMcpAndClusterV4(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.data_dir = Path(self.tmp.name) / "server_data"
@@ -193,9 +290,6 @@ class TestServerAndHooksAndMcp(unittest.TestCase):
         self.base = f"http://127.0.0.1:{self.port}"
         self.thread = threading.Thread(target=self.srv.serve_forever, daemon=True)
         self.thread.start()
-        boot = json.loads((self.data_dir / "admin-bootstrap.json").read_text(encoding="utf-8"))
-        self.admin_token = boot["adminToken"]
-        self.admin_acct_token = boot["adminAccountToken"]
 
     def tearDown(self) -> None:
         self.srv.shutdown()
@@ -204,860 +298,506 @@ class TestServerAndHooksAndMcp(unittest.TestCase):
         self.thread.join(timeout=3)
         self.tmp.cleanup()
 
-    def test_auth_crud_multiaccount_and_calibration(self) -> None:
-        # Unauthenticated rejected
-        c, _ = _http("GET", f"{self.base}/api/v1/admin/overview")
-        self.assertEqual(c, 401)
-        c, _ = _http("GET", f"{self.base}/api/v1/client/status")
-        self.assertEqual(c, 401)
-
-        # Healthz & Web Admin HTML
-        c, h = _http("GET", f"{self.base}/healthz")
+    def _setup_admin_and_dellsin(self) -> tuple[str, str, str, str]:
+        c, st = _http("GET", f"{self.base}/api/v1/auth/status")
         self.assertEqual(c, 200)
-        self.assertTrue(h["ok"])
-        with urllib.request.urlopen(f"{self.base}/", timeout=5) as r:
-            self.assertEqual(r.status, 200)
-            self.assertIn("Family Quota Guard", r.read().decode("utf-8"))
+        self.assertTrue(st["needsAdminSetup"])
 
-        # Create family member (default 50% Ultra 5x, hard_block)
+        c, setup = _http("POST", f"{self.base}/api/v1/auth/setup", {"login": "admin", "password": "AdminPassword1!"})
+        self.assertEqual(c, 200)
+        self.assertTrue(setup["isAdmin"])
+        adm_tok = setup["sessionToken"]
+
+        # Duplicate setup rejected
+        c, _ = _http("POST", f"{self.base}/api/v1/auth/setup", {"login": "admin2", "password": "OtherPassword1!"})
+        self.assertEqual(c, 409)
+
+        # Login returns deterministic session token across devices
+        c, login1 = _http("POST", f"{self.base}/api/v1/auth/login", {"login": "admin", "password": "AdminPassword1!"})
+        c2, login2 = _http("POST", f"{self.base}/api/v1/auth/login", {"login": "admin", "password": "AdminPassword1!"})
+        self.assertEqual(c, 200)
+        self.assertEqual(c2, 200)
+        self.assertEqual(login1["sessionToken"], login2["sessionToken"])
+        self.assertEqual(login1["sessionToken"], adm_tok)
+
+        # Create dellsin with login + password
         c, created = _http(
             "POST",
             f"{self.base}/api/v1/admin/accounts",
-            {"displayName": "Brother"},
-            headers={"X-Admin-Token": self.admin_token},
+            {"displayName": "DELLSIN", "login": "dellsin", "password": "DellsinPassword1!", "gemini5hPct": 50.0, "gemini7dPct": 50.0},
+            headers={"X-Admin-Token": adm_tok},
         )
         self.assertEqual(c, 201)
-        bro_id = created["account"]["id"]
-        bro_tok = created["accountToken"]
-        self.assertEqual(created["account"]["gemini5hPct"], 50.0)
-        self.assertEqual(created["account"]["enforcementMode"], "hard_block")
+        dell_id = created["account"]["id"]
+        c, d_login = _http("POST", f"{self.base}/api/v1/auth/login", {"login": "dellsin", "password": "DellsinPassword1!"})
+        self.assertEqual(c, 200)
+        self.assertFalse(d_login["isAdmin"])
+        dell_tok = d_login["sessionToken"]
+        return adm_tok, dell_id, dell_tok, d_login["account"]["login"]
 
-        # Ingest 50.0 units for Brother (> 50% of 96.0 = 48.0 units!)
+    def test_auth_multidevice_manual_override_reset_and_cycle_reset(self) -> None:
+        # Both health endpoints work
+        for ep in ("/healthz", "/api/v1/health"):
+            c, h = _http("GET", f"{self.base}{ep}")
+            self.assertEqual(c, 200)
+            self.assertEqual(h["version"], "4.0.0")
+
+        # Unauthenticated blocked
+        self.assertEqual(_http("GET", f"{self.base}/api/v1/admin/overview")[0], 401)
+        self.assertEqual(_http("GET", f"{self.base}/api/v1/client/status")[0], 401)
+
+        adm_tok, dell_id, dell_tok, dell_login = self._setup_admin_and_dellsin()
+        self.assertEqual(dell_login, "dellsin")
+
         now_ts = time.time()
-        ev = {
-            "event_id": "ev_bro_1",
-            "conv_id": "c1",
-            "ts": now_ts - 10,
-            "raw_model": "gemini-4-neon",
-            "model_label": "Gemini 4 Neon",
-            "bucket": "gemini",
-            "input_tokens": 1000000,
-            "cache_read_tokens": 0,
-            "output_tokens": 4800000,
-            "quota_units": 50.0,
-        }
-        c, chk = _http(
-            "POST",
-            f"{self.base}/api/v1/client/check",
-            {"events": [ev], "modelName": "gemini-4-neon", "hostname": "PC-BRO", "deviceId": "dev_bro_1"},
-            headers={"X-Account-Token": bro_tok},
-        )
-        self.assertEqual(c, 200)
-        self.assertEqual(chk["decision"]["action"], "block")
+        r5 = utc_iso(now_ts + 4 * 3600)
+        r7 = utc_iso(now_ts + 5 * 86400)
 
-        # Duplicate event_id is idempotent
-        c, chk2 = _http(
-            "POST",
-            f"{self.base}/api/v1/client/check",
-            {"events": [ev], "modelName": "gemini-4-neon", "deviceId": "dev_bro_1"},
-            headers={"X-Account-Token": bro_tok},
-        )
-        self.assertEqual(chk2["account"]["gemini"]["session5h"]["usedUnits"], 50.0)
-
-        # Admin account has its own independent 0% counter!
-        c, adm_chk = _http(
-            "POST",
-            f"{self.base}/api/v1/client/check",
-            {"events": [], "modelName": "gemini-4-neon"},
-            headers={"X-Account-Token": self.admin_acct_token},
-        )
-        self.assertEqual(c, 200)
-        self.assertEqual(adm_chk["decision"]["action"], "allow")
-        self.assertEqual(adm_chk["account"]["gemini"]["session5h"]["usedUnits"], 0.0)
-        # Combined family usage is 50.0 units
-        self.assertEqual(adm_chk["account"]["gemini"]["session5h"]["familyUsedUnits"], 50.0)
-
-        # Calibrate: real remaining 5h = 60% (so 40% used = 50.0 units -> real limit5h = 125.0)
-        c, cal = _http(
-            "POST",
-            f"{self.base}/api/v1/admin/calibrate",
-            {"bucket": "gemini", "remaining5hPct": 60.0},
-            headers={"X-Admin-Token": self.admin_token},
-        )
-        self.assertEqual(c, 200)
-        self.assertEqual(cal["subscription"]["gemini"]["limit5h"], 125.0)
-
-        # Now Brother's 50% share is 62.5 units, so 50.0 units = 80% -> warn, not block!
-        c, chk3 = _http(
-            "POST",
-            f"{self.base}/api/v1/client/check",
-            {"events": [], "modelName": "gemini-4-neon", "deviceId": "dev_bro_1"},
-            headers={"X-Account-Token": bro_tok},
-        )
-        self.assertEqual(chk3["decision"]["action"], "warn")
-
-        # Set Admin PIN and verify PIN auth
+        # Initial baseline sync from admin (90% rem -> 10% baseline, 0% attributed)
         c, _ = _http(
-            "PATCH",
-            f"{self.base}/api/v1/admin/subscription",
-            {"newAdminPin": "4321"},
-            headers={"X-Admin-Token": self.admin_token},
-        )
-        self.assertEqual(c, 200)
-        c, _ = _http("POST", f"{self.base}/api/v1/admin/verify", {}, headers={"X-Admin-Token": "4321"})
-        self.assertEqual(c, 200)
-
-        # Delete Brother
-        c, _ = _http("DELETE", f"{self.base}/api/v1/admin/accounts/{bro_id}", headers={"X-Admin-Token": "4321"})
-        self.assertEqual(c, 200)
-
-    def test_hooks_strict_protojson_and_mcp_server(self) -> None:
-        # Prepare isolated plugin data dir
-        pdata = Path(self.tmp.name) / "pdata"
-        pdata.mkdir(parents=True)
-        # Create a member over 100%
-        _, created = _http(
             "POST",
-            f"{self.base}/api/v1/admin/accounts",
-            {"displayName": "HookUser", "gemini5hPct": 10.0},
-            headers={"X-Admin-Token": self.admin_token},
-        )
-        tok = created["accountToken"]
-        _http(
-            "POST",
-            f"{self.base}/api/v1/client/check",
+            f"{self.base}/api/v1/client/sync",
             {
-                "events": [
-                    {
-                        "event_id": "ev_hook_1",
-                        "conv_id": "c1",
-                        "ts": time.time() - 5,
-                        "raw_model": "gemini-4-neon",
-                        "model_label": "Gemini 4 Neon",
-                        "bucket": "gemini",
-                        "input_tokens": 1000000,
-                        "cache_read_tokens": 0,
-                        "output_tokens": 1000000,
-                        "quota_units": 10.0,
-                    }
-                ],
+                "deviceId": "dev_adm_1",
+                "hostname": "PC-ADMIN",
                 "modelName": "gemini-4-neon",
+                "lsSnapshot": {
+                    "googleEmail": "owner@gmail.com",
+                    "buckets": {"gemini": {"5h": {"remainingFraction": 0.90, "resetTime": r5}, "7d": {"remainingFraction": 0.90, "resetTime": r7}}},
+                },
             },
-            headers={"X-Account-Token": tok},
+            headers={"X-Account-Token": adm_tok},
         )
-        (pdata / "client-config.json").write_text(
-            json.dumps({"serverUrl": self.base, "accountToken": tok, "offlineBehavior": "use_cache"}),
-            encoding="utf-8",
-        )
+        self.assertEqual(c, 200)
 
-        env = dict(os.environ)
-        env["PLUGIN_ROOT"] = str(PLUGIN_ROOT)
-        env["PLUGIN_DATA"] = str(pdata)
-        env.pop("ANTIGRAVITY_LS_ADDRESS", None)
-        env.pop("ANTIGRAVITY_CSRF_TOKEN", None)
-        env["FQG_DISABLE_LS"] = "1"
-
-        # 1. PreInvocation -> block
-        p = subprocess.run(
-            [sys.executable, str(PLUGIN_ROOT / "hooks" / "quota_hook.py"), "pre_invocation"],
-            input=json.dumps({"conversationId": "conv1", "modelName": "gemini-4-neon"}),
-            text=True,
-            capture_output=True,
-            env=env,
-            encoding="utf-8",
-        )
-        self.assertEqual(p.returncode, 0)
-        out = json.loads(p.stdout)
-        self.assertEqual(set(out.keys()), {"injectSteps", "terminationBehavior"})
-        self.assertEqual(out["terminationBehavior"], "terminate")
-
-        # 2. PreToolUse (invoke_subagent) -> deny
-        p2 = subprocess.run(
-            [sys.executable, str(PLUGIN_ROOT / "hooks" / "quota_hook.py"), "pre_tool_use"],
-            input=json.dumps({"toolCall": {"name": "invoke_subagent", "args": {"Model": "pro"}}}),
-            text=True,
-            capture_output=True,
-            env=env,
-            encoding="utf-8",
-        )
-        self.assertEqual(p2.returncode, 0)
-        out2 = json.loads(p2.stdout)
-        self.assertEqual(out2["decision"], "deny")
-
-        # 3. Stop with quota error -> {} and records quota_exhausted in audit
-        p3 = subprocess.run(
-            [sys.executable, str(PLUGIN_ROOT / "hooks" / "quota_hook.py"), "stop"],
-            input=json.dumps({"terminationReason": "ERROR", "error": "429 RESOURCE_EXHAUSTED quota", "modelName": "gemini-4-neon"}),
-            text=True,
-            capture_output=True,
-            env=env,
-            encoding="utf-8",
-        )
-        self.assertEqual(p3.returncode, 0)
-        self.assertEqual(json.loads(p3.stdout), {})
-
-        # 4. MCP stdio JSON-RPC 2.0 handshake
-        requests_ndjson = "\n".join(
-            [
-                json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}),
-                json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
-                json.dumps({"jsonrpc": "2.0", "id": 3, "method": "resources/read", "params": {"uri": "ui://family-quota-guard/app.html"}}),
-                json.dumps({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "open_quota_guard", "arguments": {}}}),
-            ]
-        ) + "\n"
-        pmcp = subprocess.run(
-            [sys.executable, "-u", str(PLUGIN_ROOT / "mcp" / "quota_mcp.py"), f"--data-dir={pdata}"],
-            input=requests_ndjson,
-            text=True,
-            capture_output=True,
-            env=env,
-            encoding="utf-8",
-        )
-        self.assertEqual(pmcp.returncode, 0)
-        lines = [json.loads(line) for line in pmcp.stdout.strip().splitlines()]
-        self.assertEqual(len(lines), 4)
-        self.assertEqual(lines[0]["result"]["serverInfo"]["name"], "family-quota-guard")
-        html = lines[2]["result"]["contents"][0]["text"]
-        self.assertIn("Family Quota Guard", html)
-        self.assertLess(len(html.encode("utf-8")), 1_048_576)
-        self.assertNotIn(tok, lines[3]["result"]["content"][0]["text"])
-
-    def test_auto_calibrate_on_exhausted_and_mcp_calibrate_tool(self) -> None:
-        _, created = _http(
-            "POST",
-            f"{self.base}/api/v1/admin/accounts",
-            {"displayName": "AutoCalUser"},
-            headers={"X-Admin-Token": self.admin_token},
-        )
-        tok = created["accountToken"]
-
-        # Spurious 429 at 0 units -> must NOT corrupt limit5h
-        _http(
-            "POST",
-            f"{self.base}/api/v1/client/report-event",
-            {"eventType": "quota_exhausted", "details": {"bucket": "gemini", "rawModel": "gemini-4-neon"}},
-            headers={"X-Account-Token": tok},
-        )
-        _, ov0 = _http("GET", f"{self.base}/api/v1/admin/overview", headers={"X-Admin-Token": self.admin_token})
-        self.assertEqual(ov0["overview"]["subscription"]["gemini"]["limit5h"], 96.0)
-
-        # Ingest 70.0 units (>= 65% of 96.0) and report LS-confirmed quota_exhausted -> auto-calibrates!
-        _http(
-            "POST",
-            f"{self.base}/api/v1/client/check",
-            {
-                "events": [
-                    {
-                        "event_id": "ev_autocal_1",
-                        "conv_id": "c_ac",
-                        "ts": time.time() - 5,
-                        "raw_model": "gemini-4-neon",
-                        "model_label": "Gemini 4 Neon",
-                        "bucket": "gemini",
-                        "input_tokens": 1000000,
-                        "cache_read_tokens": 0,
-                        "output_tokens": 6800000,
-                        "quota_units": 70.0,
-                    }
-                ],
-                "modelName": "gemini-4-neon",
-            },
-            headers={"X-Account-Token": tok},
-        )
-        _http(
-            "POST",
-            f"{self.base}/api/v1/client/report-event",
-            {"eventType": "quota_exhausted", "details": {"bucket": "gemini", "rawModel": "gemini-4-neon", "lsConfirmed": True}},
-            headers={"X-Account-Token": tok},
-        )
-        _, ov1 = _http("GET", f"{self.base}/api/v1/admin/overview", headers={"X-Admin-Token": self.admin_token})
-        self.assertAlmostEqual(ov1["overview"]["subscription"]["gemini"]["limit5h"], 70.0, delta=0.2)
-        self.assertGreater(ov1["overview"]["familyPool"]["gemini"]["session5h"]["confidence"], 80)
-
-        # Test calibrate_quota MCP tool with stored adminToken (no token leaked in text!)
-        pdata = Path(self.tmp.name) / "pdata_cal"
-        pdata.mkdir(parents=True)
-        (pdata / "client-config.json").write_text(
-            json.dumps({"serverUrl": self.base, "accountToken": tok, "adminToken": self.admin_token}),
-            encoding="utf-8",
-        )
-        env = dict(os.environ)
-        env["PLUGIN_ROOT"] = str(PLUGIN_ROOT)
-        env["PLUGIN_DATA"] = str(pdata)
-        env.pop("ANTIGRAVITY_LS_ADDRESS", None)
-        env.pop("ANTIGRAVITY_CSRF_TOKEN", None)
-        env["FQG_DISABLE_LS"] = "1"
-        req_line = json.dumps(
-            {
-                "jsonrpc": "2.0",
-                "id": 10,
-                "method": "tools/call",
-                "params": {"name": "calibrate_quota", "arguments": {"usageText": "Gemini: 50% 2ч 30м"}},
-            }
-        ) + "\n"
-        pmcp = subprocess.run(
-            [sys.executable, "-u", str(PLUGIN_ROOT / "mcp" / "quota_mcp.py"), f"--data-dir={pdata}"],
-            input=req_line,
-            text=True,
-            capture_output=True,
-            env=env,
-            encoding="utf-8",
-        )
-        self.assertEqual(pmcp.returncode, 0)
-        res = json.loads(pmcp.stdout.strip())
-        self.assertTrue(res["result"]["structuredContent"]["ok"])
-        self.assertNotIn(self.admin_token, res["result"]["content"][0]["text"])
-
-    def test_v2_multidevice_dedup_and_non_destructive_reset(self) -> None:
-        # 1. Offset-invariant event_id across CRLF / prepended lines
-        with tempfile.TemporaryDirectory() as td:
-            bdir = Path(td) / "brain"
-            tpath = bdir / "conv-md" / ".system_generated" / "logs" / "transcript.jsonl"
-            tpath.parent.mkdir(parents=True)
-            row = {
-                "type": "PLANNER_RESPONSE",
-                "status": "DONE",
-                "step_index": 7,
-                "created_at": utc_iso(time.time() - 60),
-                "model": "gemini-4-neon-medium",
-                "input_tokens": 20000,
-                "cache_read_tokens": 10000,
-                "output_tokens": 500,
-            }
-            tpath.write_text(json.dumps(row) + "\n", encoding="utf-8")
-            ev1, _ = scan_transcripts_incremental({}, [bdir])
-            self.assertEqual(len(ev1), 1)
-            tpath.write_bytes((json.dumps({"type": "USER_INPUT", "text": "hi"}) + "\r\n" + json.dumps(row) + "\r\n").encode("utf-8"))
-            ev2, _ = scan_transcripts_incremental({}, [bdir])
-            self.assertEqual(len(ev2), 1)
-            self.assertEqual(ev1[0]["event_id"], ev2[0]["event_id"])
-
-        # 2. Multi-device sync on single accountToken
-        _, created = _http(
-            "POST",
-            f"{self.base}/api/v1/admin/accounts",
-            {"displayName": "MultiPC", "gemini5hPct": 50.0, "gemini7dPct": 50.0},
-            headers={"X-Admin-Token": self.admin_token},
-        )
-        acc_id = created["account"]["id"]
-        tok = created["accountToken"]
-        now_ts = time.time()
-
-        for idx, (did, host, units) in enumerate([("dev_1", "PC-1", 12.0), ("dev_2", "PC-2", 18.0), ("dev_3", "LAPTOP-3", 6.0)]):
+        # dellsin spends 12% on dev_1 and 8% on dev_2
+        for dev_id, host, rem5, delta5 in [("dev_d1", "PC-DELL-1", 0.78, 12.0), ("dev_d2", "LAPTOP-DELL-2", 0.70, 8.0)]:
             c, r = _http(
                 "POST",
-                f"{self.base}/api/v1/client/check",
+                f"{self.base}/api/v1/client/sync",
                 {
-                    "deviceId": did,
-                    "deviceName": host,
+                    "deviceId": dev_id,
                     "hostname": host,
                     "modelName": "gemini-4-neon",
-                    "events": [
-                        {
-                            "event_id": f"md_ev_{idx}",
-                            "conv_id": f"c_{idx}",
-                            "ts": now_ts - 30 + idx,
-                            "raw_model": "gemini-4-neon",
-                            "model_label": "Gemini 4 Neon",
-                            "bucket": "gemini",
-                            "input_tokens": 500000,
-                            "cache_read_tokens": 0,
-                            "output_tokens": 500000,
-                            "quota_units": units,
-                        }
-                    ],
+                    "isTurnSync": True,
+                    "clientDeltas": {"gemini": {"5h": delta5}},
+                    "clientPreTs": now_ts,
+                    "lsSnapshot": {
+                        "googleEmail": "owner@gmail.com",
+                        "buckets": {"gemini": {"5h": {"remainingFraction": rem5, "resetTime": r5}, "7d": {"remainingFraction": 0.90, "resetTime": r7}}},
+                    },
                 },
-                headers={"X-Account-Token": tok},
+                headers={"X-Account-Token": dell_tok},
             )
             self.assertEqual(c, 200)
             self.assertEqual(r["decision"]["action"], "allow")
 
-        _, ov = _http("GET", f"{self.base}/api/v1/admin/overview", headers={"X-Admin-Token": self.admin_token})
-        acc_ov = next(a for a in ov["overview"]["accounts"] if a["id"] == acc_id)
-        self.assertEqual(acc_ov["deviceCount"], 3)
-        self.assertEqual(acc_ov["gemini"]["session5h"]["usedUnits"], 36.0)
-        self.assertAlmostEqual(acc_ov["gemini"]["session5h"]["planPct"], 37.5, delta=0.2)
-        self.assertAlmostEqual(acc_ov["gemini"]["weekly7d"]["planPct"], 11.3, delta=0.2)
-        by_dev_id = {d["deviceId"]: d for d in acc_ov["devices"]}
-        self.assertEqual(by_dev_id["dev_2"]["gemini5h"]["units"], 18.0)
+        _, ov = _http("GET", f"{self.base}/api/v1/admin/overview", headers={"X-Admin-Token": adm_tok})
+        dell_ov = next(a for a in ov["overview"]["accounts"] if a["id"] == dell_id)
+        self.assertAlmostEqual(dell_ov["gemini"]["session5h"]["planPct"], 20.0, delta=0.2)
+        self.assertAlmostEqual(dell_ov["gemini"]["session5h"]["personalPct"], 40.0, delta=0.4)
+        self.assertEqual(dell_ov["deviceCount"], 2)
 
-        # Disable dev_2 -> blocks dev_2, dev_1 still allowed
+        # Disable dev_d2 -> blocks dev_d2 while allowing dev_d1
         c, _ = _http(
             "PATCH",
-            f"{self.base}/api/v1/admin/accounts/{acc_id}/devices/dev_2",
+            f"{self.base}/api/v1/admin/accounts/{dell_id}/devices/dev_d2",
             {"enabled": False},
-            headers={"X-Admin-Token": self.admin_token},
+            headers={"X-Admin-Token": adm_tok},
         )
         self.assertEqual(c, 200)
-        _, chk_d2 = _http(
+        _, d2_res = _http(
             "POST",
-            f"{self.base}/api/v1/client/check",
-            {"deviceId": "dev_2", "hostname": "PC-2", "modelName": "gemini-4-neon"},
-            headers={"X-Account-Token": tok},
+            f"{self.base}/api/v1/client/sync",
+            {"deviceId": "dev_d2", "modelName": "gemini-4-neon"},
+            headers={"X-Account-Token": dell_tok},
         )
-        self.assertEqual(chk_d2["decision"]["action"], "block")
-        self.assertEqual(chk_d2["decision"]["thresholdBucket"], "device_disabled")
-        _, chk_d1 = _http(
+        self.assertEqual(d2_res["decision"]["action"], "block")
+        self.assertEqual(d2_res["decision"]["thresholdBucket"], "device_disabled")
+        _, d1_res = _http(
             "POST",
-            f"{self.base}/api/v1/client/check",
-            {"deviceId": "dev_1", "hostname": "PC-1", "modelName": "gemini-4-neon"},
-            headers={"X-Account-Token": tok},
+            f"{self.base}/api/v1/client/sync",
+            {"deviceId": "dev_d1", "modelName": "gemini-4-neon"},
+            headers={"X-Account-Token": dell_tok},
         )
-        self.assertEqual(chk_d1["decision"]["action"], "allow")
+        self.assertEqual(d1_res["decision"]["action"], "allow")
 
-        # Non-destructive reset-usage: account becomes 0, familyPool keeps 36.0!
+        # Manual set-usage with auto-rebalance
+        c, su = _http(
+            "POST",
+            f"{self.base}/api/v1/admin/accounts/{dell_id}/set-usage",
+            {"gemini5hPlanPct": 15.0, "rebalance": True},
+            headers={"X-Admin-Token": adm_tok},
+        )
+        self.assertEqual(c, 200)
+        self.assertAlmostEqual(su["account"]["gemini"]["session5h"]["planPct"], 15.0, delta=0.2)
+
+        # Non-destructive reset-usage shifts into initialBaseline (Google live pool stays 30%)
         c, rst = _http(
             "POST",
-            f"{self.base}/api/v1/admin/accounts/{acc_id}/reset-usage",
-            {"bucket": "both"},
-            headers={"X-Admin-Token": self.admin_token},
+            f"{self.base}/api/v1/admin/accounts/{dell_id}/reset-usage",
+            {"bucket": "gemini", "window": "5h"},
+            headers={"X-Admin-Token": adm_tok},
         )
         self.assertEqual(c, 200)
-        self.assertEqual(rst["account"]["gemini"]["session5h"]["usedUnits"], 0.0)
-        self.assertEqual(rst["overview"]["familyPool"]["gemini"]["session5h"]["familyUsedUnits"], 36.0)
+        self.assertEqual(rst["account"]["gemini"]["session5h"]["planPct"], 0.0)
+        self.assertAlmostEqual(rst["overview"]["familyPool"]["gemini"]["session5h"]["familyPct"], 30.0, delta=0.2)
 
-    def test_v2_ls_auto_calibration_and_500pct_protection(self) -> None:
-        from http.server import BaseHTTPRequestHandler, HTTPServer
-        import threading
+        # Re-add usage then trigger Google cycle reset -> clears ledger & device counters to 0%
+        _http(
+            "POST",
+            f"{self.base}/api/v1/client/sync",
+            {
+                "deviceId": "dev_d1",
+                "isTurnSync": True,
+                "clientDeltas": {"gemini": {"5h": 5.0}},
+                "clientPreTs": time.time(),
+                "lsSnapshot": {
+                    "googleEmail": "owner@gmail.com",
+                    "buckets": {"gemini": {"5h": {"remainingFraction": 0.65, "resetTime": r5}}},
+                },
+            },
+            headers={"X-Account-Token": dell_tok},
+        )
+        r5_next = utc_iso(now_ts + 9 * 3600)
+        _http(
+            "POST",
+            f"{self.base}/api/v1/client/sync",
+            {
+                "deviceId": "dev_d1",
+                "lsSnapshot": {
+                    "googleEmail": "owner@gmail.com",
+                    "buckets": {"gemini": {"5h": {"remainingFraction": 1.0, "resetTime": r5_next}}},
+                },
+            },
+            headers={"X-Account-Token": dell_tok},
+        )
+        _, ov_after_rst = _http("GET", f"{self.base}/api/v1/admin/overview", headers={"X-Admin-Token": adm_tok})
+        dell_rst = next(a for a in ov_after_rst["overview"]["accounts"] if a["id"] == dell_id)
+        self.assertEqual(dell_rst["gemini"]["session5h"]["planPct"], 0.0)
 
-        now_ts = time.time()
-        reset_iso = utc_iso(now_ts + 4 * 3600)
-        ls_state = {"rem": 0.90}
+        # Password change revokes old session token
+        c, _ = _http(
+            "PATCH",
+            f"{self.base}/api/v1/admin/accounts/{dell_id}",
+            {"password": "NewDellsinPassword2!"},
+            headers={"X-Admin-Token": adm_tok},
+        )
+        self.assertEqual(c, 200)
+        self.assertEqual(_http("GET", f"{self.base}/api/v1/client/status", headers={"X-Account-Token": dell_tok})[0], 401)
+        c, d_new = _http("POST", f"{self.base}/api/v1/auth/login", {"login": "dellsin", "password": "NewDellsinPassword2!"})
+        self.assertEqual(c, 200)
+        self.assertNotEqual(d_new["sessionToken"], dell_tok)
 
-        class MockLSHandler(BaseHTTPRequestHandler):
-            def do_POST(self) -> None:
+    def test_silent_ls_discovery_hooks_zero_pre_http_and_stop_dedup(self) -> None:
+        adm_tok, _dell_id, dell_tok, _ = self._setup_admin_and_dellsin()
+
+        # Counting reverse proxy in front of self.base to assert 0 HTTP calls on PreInvocation / PreToolUse / deduped Stop
+        hit_paths: list[str] = []
+        target_base = self.base
+
+        class ProxyHandler(BaseHTTPRequestHandler):
+            def _fwd(self) -> None:
+                hit_paths.append(f"{self.command} {self.path}")
                 length = int(self.headers.get("Content-Length") or "0")
-                _ = self.rfile.read(length) if length else b""
-                payload = {
-                    "userStatus": {
-                        "email": "owner@gmail.com",
-                        "userTier": {"id": "g1-ultra-lite-tier", "name": "Google AI Ultra"},
-                        "cascadeModelConfigData": {
-                            "clientModelConfigs": [
-                                {
-                                    "label": "Gemini 4 Neon (Medium)",
-                                    "quotaInfo": {"remainingFraction": ls_state["rem"], "resetTime": reset_iso},
-                                }
-                            ]
-                        },
-                    }
-                }
-                raw = json.dumps(payload).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
+                raw_body = self.rfile.read(length) if length else None
+                hdrs = {k: v for k, v in self.headers.items() if k.lower() not in ("host", "content-length")}
+                req = urllib.request.Request(f"{target_base}{self.path}", data=raw_body, headers=hdrs, method=self.command)
+                try:
+                    with urllib.request.urlopen(req, timeout=8) as r:
+                        data = r.read()
+                        self.send_response(r.status)
+                        self.send_header("Content-Type", r.headers.get("Content-Type", "application/json"))
+                        self.send_header("Content-Length", str(len(data)))
+                        self.end_headers()
+                        self.wfile.write(data)
+                except urllib.error.HTTPError as exc:
+                    data = exc.read()
+                    self.send_response(exc.code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+
+            def do_GET(self) -> None:
+                self._fwd()
+
+            def do_POST(self) -> None:
+                self._fwd()
 
             def log_message(self, fmt: str, *args: Any) -> None:
                 return
 
-        ls_srv = HTTPServer(("127.0.0.1", 0), MockLSHandler)
-        ls_port = ls_srv.server_address[1]
-        ls_thread = threading.Thread(target=ls_srv.serve_forever, daemon=True)
-        ls_thread.start()
-        try:
-            _, created = _http(
-                "POST",
-                f"{self.base}/api/v1/admin/accounts",
-                {"displayName": "MemberLS", "gemini5hPct": 50.0},
-                headers={"X-Admin-Token": self.admin_token},
-            )
-            mem_tok = created["accountToken"]
+        proxy = HTTPServer(("127.0.0.1", 0), ProxyHandler)
+        proxy_url = f"http://127.0.0.1:{proxy.server_address[1]}"
+        threading.Thread(target=proxy.serve_forever, daemon=True).start()
 
-            pdata = Path(self.tmp.name) / "pdata_ls"
-            pdata.mkdir(parents=True)
-            (pdata / "client-config.json").write_text(
-                json.dumps({"serverUrl": self.base, "accountToken": self.admin_acct_token, "offlineBehavior": "use_cache"}),
+        now_ts = time.time()
+        ls_state = {
+            "email": "owner@gmail.com",
+            "gemini5h": 0.90,
+            "gemini7d": 0.85,
+            "claude5h": 1.0,
+            "claude7d": 0.95,
+            "gemini5hReset": utc_iso(now_ts + 4 * 3600),
+            "gemini7dReset": utc_iso(now_ts + 5 * 86400),
+        }
+        ls_srv, ls_port, _ = _make_mock_ls(ls_state, use_summary=True, snake_case=True)
+        try:
+            fake_home = Path(self.tmp.name) / "fake_home"
+            daemon_dir = fake_home / ".gemini" / "antigravity" / "daemon"
+            daemon_dir.mkdir(parents=True)
+            (daemon_dir / "hub_1234.json").write_text(
+                json.dumps({"httpPort": ls_port, "csrfToken": "hub-secret"}),
                 encoding="utf-8",
             )
+            pdata = Path(self.tmp.name) / "pdata_hooks"
+            pdata.mkdir(parents=True)
+            (pdata / "client-config.json").write_text(
+                json.dumps({"serverUrl": proxy_url, "accountToken": dell_tok, "offlineBehavior": "use_cache"}),
+                encoding="utf-8",
+            )
+
+            # Verify snake_case + proto3 omitted zero fraction parsing
+            parsed_zero = parse_quota_summary(
+                {"groups": [{"name": "Gemini", "buckets": [{"window": "5h", "reset_time": ls_state["gemini5hReset"]}]}]}
+            )
+            self.assertEqual(parsed_zero["gemini"]["5h"]["remainingFraction"], 0.0)
+
             env = dict(os.environ)
-            env["HOME"] = str(self.tmp.name)
-            env["USERPROFILE"] = str(self.tmp.name)
+            env["HOME"] = str(fake_home)
+            env["USERPROFILE"] = str(fake_home)
             env["PLUGIN_ROOT"] = str(PLUGIN_ROOT)
             env["PLUGIN_DATA"] = str(pdata)
-            env["ANTIGRAVITY_LS_ADDRESS"] = f"127.0.0.1:{ls_port}"
-            env["ANTIGRAVITY_CSRF_TOKEN"] = "mock-csrf"
-            env["FQG_DISABLE_WEEKLY_CLI"] = "1"
+            env.pop("ANTIGRAVITY_LS_ADDRESS", None)
+            env.pop("ANTIGRAVITY_CSRF_TOKEN", None)
 
-            p_hook = subprocess.run(
-                [sys.executable, str(PLUGIN_ROOT / "hooks" / "quota_hook.py"), "post_invocation"],
-                input=json.dumps({"conversationId": "conv-ls", "modelName": "gemini-4-neon"}),
+            # Seed initial state-cache.json once so PreInvocation runs 100% locally
+            sync_res = sync_with_server(pdata, model_name="gemini-4-neon", ls_snapshot=None, timeout=4.0)
+            self.assertTrue(sync_res.get("online"), sync_res)
+            hit_paths.clear()
+
+            # 1. PreInvocation -> discovers hub_*.json silently, writes pre-turn-ls.json, makes 0 HTTP calls!
+            p_pre = subprocess.run(
+                [sys.executable, str(PLUGIN_ROOT / "hooks" / "quota_hook.py"), "pre_invocation"],
+                input=json.dumps({"conversationId": "c-hooks", "modelName": "gemini-4-neon"}),
                 text=True,
                 capture_output=True,
                 env=env,
                 encoding="utf-8",
             )
-            self.assertEqual(p_hook.returncode, 0)
+            self.assertEqual(p_pre.returncode, 0, p_pre.stderr)
+            self.assertEqual(hit_paths, [], f"PreInvocation must make 0 HTTP calls, got: {hit_paths}")
+            pre_file = json.loads((pdata / "pre-turn-ls.json").read_text(encoding="utf-8"))
+            self.assertAlmostEqual(pre_file["buckets"]["gemini"]["5h"]["remainingFraction"], 0.90, places=3)
 
-            # 2. Delta calibration first: +5.0 units and LS remainingFraction drops 0.90 -> 0.85 (5% delta => implied 100.0)
+            # 2. PreToolUse -> 0 HTTP calls
+            p_tool = subprocess.run(
+                [sys.executable, str(PLUGIN_ROOT / "hooks" / "quota_hook.py"), "pre_tool_use"],
+                input=json.dumps({"toolCall": {"name": "invoke_subagent", "args": {"Model": "pro"}}}),
+                text=True,
+                capture_output=True,
+                env=env,
+                encoding="utf-8",
+            )
+            self.assertEqual(p_tool.returncode, 0)
+            self.assertEqual(json.loads(p_tool.stdout)["decision"], "allow")
+            self.assertEqual(hit_paths, [])
+
+            # Seed server baseline (0.90 rem) before turn delta
             _http(
                 "POST",
-                f"{self.base}/api/v1/client/check",
+                f"{self.base}/api/v1/client/sync",
                 {
-                    "deviceId": "dev_adm_ls",
-                    "events": [
-                        {
-                            "event_id": "ev_ls_delta",
-                            "conv_id": "c_d",
-                            "ts": now_ts - 2,
-                            "raw_model": "gemini-4-neon",
-                            "model_label": "Gemini 4 Neon",
-                            "bucket": "gemini",
-                            "input_tokens": 500000,
-                            "cache_read_tokens": 0,
-                            "output_tokens": 400000,
-                            "quota_units": 5.0,
-                        }
-                    ],
+                    "deviceId": "dev_seed",
                     "lsSnapshot": {
                         "googleEmail": "owner@gmail.com",
-                        "buckets": {"gemini": {"remainingFraction": 0.85, "resetTime": reset_iso}},
+                        "buckets": {"gemini": {"5h": {"remainingFraction": 0.90, "resetTime": ls_state["gemini5hReset"]}}},
                     },
                 },
-                headers={"X-Account-Token": self.admin_acct_token},
+                headers={"X-Account-Token": adm_tok},
             )
-            _, ov = _http("GET", f"{self.base}/api/v1/admin/overview", headers={"X-Admin-Token": self.admin_token})
-            self.assertEqual(ov["overview"]["subscription"]["primaryGoogleEmail"], "owner@gmail.com")
-            self.assertEqual(ov["overview"]["subscription"]["gemini"]["limit5h"], 96.0)
-            self.assertAlmostEqual(ov["overview"]["familyPool"]["gemini"]["session5h"]["pctPerUnit"], 1.0, delta=0.1)
 
-            # 3. Member uploads inflated 240.0 units + guest@gmail.com LS (ignored!): LS-anchored protection keeps familyPct=15%
-            c, mem_chk = _http(
-                "POST",
-                f"{self.base}/api/v1/client/check",
-                {
-                    "deviceId": "dev_mem_ls",
-                    "events": [
-                        {
-                            "event_id": "ev_ls_big",
-                            "conv_id": "c_big",
-                            "ts": now_ts - 10,
-                            "raw_model": "gemini-4-neon",
-                            "model_label": "Gemini 4 Neon",
-                            "bucket": "gemini",
-                            "input_tokens": 1000000,
-                            "cache_read_tokens": 0,
-                            "output_tokens": 23800000,
-                            "quota_units": 240.0,
-                        }
-                    ],
-                    "modelName": "gemini-4-neon",
-                    "lsSnapshot": {
-                        "googleEmail": "guest@gmail.com",
-                        "buckets": {"gemini": {"remainingFraction": 0.20, "resetTime": reset_iso}},
-                    },
-                },
-                headers={"X-Account-Token": mem_tok},
+            # 3. PostInvocation after model spent 7% -> sends 1 sync with delta
+            ls_state["gemini5h"] = 0.83
+            hit_paths.clear()
+            p_post = subprocess.run(
+                [sys.executable, str(PLUGIN_ROOT / "hooks" / "quota_hook.py"), "post_invocation"],
+                input=json.dumps({"conversationId": "c-hooks", "modelName": "gemini-4-neon"}),
+                text=True,
+                capture_output=True,
+                env=env,
+                encoding="utf-8",
             )
-            self.assertEqual(c, 200)
-            g5 = mem_chk["account"]["gemini"]["session5h"]
-            self.assertEqual(g5["quotaSource"], "google_ls")
-            self.assertEqual(g5["familyPct"], 15.0)
-            self.assertAlmostEqual(g5["planPct"], 14.7, delta=0.2)
-            self.assertAlmostEqual(g5["personalPct"], 29.4, delta=0.4)
+            self.assertEqual(p_post.returncode, 0, p_post.stderr)
+            self.assertEqual(len(hit_paths), 1)
+            _, ov = _http("GET", f"{self.base}/api/v1/admin/overview", headers={"X-Admin-Token": adm_tok})
+            dell_ov = next(a for a in ov["overview"]["accounts"] if a["login"] == "dellsin")
+            self.assertAlmostEqual(dell_ov["gemini"]["session5h"]["planPct"], 7.0, delta=0.2)
+
+            # 4. Stop within 5s with 0 delta -> deduplicated (0 HTTP calls!)
+            hit_paths.clear()
+            p_stop_dedup = subprocess.run(
+                [sys.executable, str(PLUGIN_ROOT / "hooks" / "quota_hook.py"), "stop"],
+                input=json.dumps({"conversationId": "c-hooks", "modelName": "gemini-4-neon"}),
+                text=True,
+                capture_output=True,
+                env=env,
+                encoding="utf-8",
+            )
+            self.assertEqual(p_stop_dedup.returncode, 0)
+            self.assertEqual(hit_paths, [], f"Stop 0-delta within 5s must skip HTTP, got: {hit_paths}")
+
+            # 5. Stop with RESOURCE_EXHAUSTED -> bypasses dedup and notifies server
+            p_stop_err = subprocess.run(
+                [sys.executable, str(PLUGIN_ROOT / "hooks" / "quota_hook.py"), "stop"],
+                input=json.dumps({"conversationId": "c-hooks", "modelName": "gemini-4-neon", "error": "429 RESOURCE_EXHAUSTED"}),
+                text=True,
+                capture_output=True,
+                env=env,
+                encoding="utf-8",
+            )
+            self.assertEqual(p_stop_err.returncode, 0)
+            self.assertEqual(len(hit_paths), 1)
         finally:
             ls_srv.shutdown()
             ls_srv.server_close()
+            proxy.shutdown()
+            proxy.server_close()
 
-    def test_agy_usage_parser_and_nested_weekly_ls(self) -> None:
-        from plugin.shared.client_sync import parse_agy_usage_output
+        # Also test GetUserStatus fallback when RetrieveUserQuotaSummary returns 404
+        ls_fb, ls_fb_port, _ = _make_mock_ls({"email": "fb@gmail.com", "gemini5h": 0.65}, use_summary=False)
+        try:
+            pdata_fb = Path(self.tmp.name) / "pdata_fb"
+            pdata_fb.mkdir(parents=True)
+            old_addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS")
+            old_csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
+            os.environ["ANTIGRAVITY_LS_ADDRESS"] = f"127.0.0.1:{ls_fb_port}"
+            os.environ["ANTIGRAVITY_CSRF_TOKEN"] = "fb-csrf"
+            try:
+                snap_fb = probe_antigravity_ls(pdata_fb, force=True)
+                self.assertIsNotNone(snap_fb)
+                self.assertEqual(snap_fb["googleEmail"], "fb@gmail.com")
+                self.assertAlmostEqual(snap_fb["buckets"]["gemini"]["5h"]["remainingFraction"], 0.65, places=3)
+            finally:
+                if old_addr is None:
+                    os.environ.pop("ANTIGRAVITY_LS_ADDRESS", None)
+                else:
+                    os.environ["ANTIGRAVITY_LS_ADDRESS"] = old_addr
+                if old_csrf is None:
+                    os.environ.pop("ANTIGRAVITY_CSRF_TOKEN", None)
+                else:
+                    os.environ["ANTIGRAVITY_CSRF_TOKEN"] = old_csrf
+        finally:
+            ls_fb.shutdown()
+            ls_fb.server_close()
 
-        raw_agy = json.dumps({
-            "conversation_id": "",
-            "status": "SUCCESS",
-            "command": {
-                "name": "usage",
-                "data": {
-                    "groups": [
-                        {
-                            "name": "Gemini Models",
-                            "buckets": [
-                                {
-                                    "id": "gemini-weekly",
-                                    "name": "Weekly Limit Remaining",
-                                    "window": "weekly",
-                                    "remaining_fraction": 0.37782878,
-                                    "reset_time": "2026-12-18T08:03:09Z",
-                                },
-                                {
-                                    "id": "gemini-5h",
-                                    "name": "Five Hour Limit Remaining",
-                                    "window": "5h",
-                                    "remaining_fraction": 0.79291767,
-                                    "reset_time": "2026-12-17T00:45:27Z",
-                                },
-                            ],
-                        },
-                        {
-                            "name": "Claude and GPT models",
-                            "buckets": [
-                                {
-                                    "id": "3p-weekly",
-                                    "name": "Weekly Limit Remaining",
-                                    "window": "weekly",
-                                    "remaining_fraction": 1,
-                                    "reset_time": "1970-01-01T00:00:00Z",
-                                },
-                                {
-                                    "id": "3p-5h",
-                                    "name": "Five Hour Limit Remaining",
-                                    "window": "5h",
-                                    "remaining_fraction": 1,
-                                    "reset_time": "1970-01-01T00:00:00Z",
-                                },
-                            ],
-                        },
-                    ]
-                },
-            },
-        })
-        parsed = parse_agy_usage_output(raw_agy)
-        self.assertIsNotNone(parsed)
-        self.assertAlmostEqual(parsed["gemini"]["7d"]["remainingFraction"], 0.37782878, places=6)
-        self.assertEqual(parsed["gemini"]["7d"]["resetTime"], "2026-12-18T08:03:09Z")
-        self.assertEqual(parsed["claudeGpt"]["7d"]["resetTime"], "1970-01-01T00:00:00Z")
-
-        # Test HTTP /api/v1/admin/calibrate with nested 4-window snapshot + idle_100
-        now_ts = time.time()
-        reset_5h = utc_iso(now_ts + 3 * 3600)
-        reset_7d = utc_iso(now_ts + 36 * 3600)
-        c, cal = _http(
-            "POST",
-            f"{self.base}/api/v1/admin/calibrate",
-            {
-                "lsSnapshot": {
-                    "googleEmail": "owner@gmail.com",
-                    "buckets": {
-                        "gemini": {
-                            "5h": {"remainingFraction": 0.79, "resetTime": reset_5h},
-                            "7d": {"remainingFraction": 0.37782878, "resetTime": reset_7d},
-                        },
-                        "claudeGpt": {
-                            "5h": {"remainingFraction": 1.0, "resetTime": "1970-01-01T00:00:00Z"},
-                            "7d": {"remainingFraction": 1.0, "resetTime": "1970-01-01T00:00:00Z"},
-                        },
-                    },
-                }
-            },
-            headers={"X-Admin-Token": self.admin_token},
+    def test_mcp_login_logout_cluster_and_bundle(self) -> None:
+        adm_tok, _, _, _ = self._setup_admin_and_dellsin()
+        pdata = Path(self.tmp.name) / "pdata_mcp"
+        pdata.mkdir(parents=True)
+        (pdata / "client-config.json").write_text(
+            json.dumps({"serverUrl": self.base, "offlineBehavior": "use_cache"}),
+            encoding="utf-8",
         )
-        self.assertEqual(c, 200)
-        _, ov = _http("GET", f"{self.base}/api/v1/admin/overview", headers={"X-Admin-Token": self.admin_token})
-        g7 = ov["overview"]["familyPool"]["gemini"]["weekly7d"]
-        c7 = ov["overview"]["familyPool"]["claudeGpt"]["weekly7d"]
-        self.assertEqual(g7["quotaSource"], "google_ls")
-        self.assertEqual(g7["familyRemainingPct"], 37.8)
-        self.assertAlmostEqual(g7["resetInSec"], 36 * 3600, delta=10)
-        self.assertEqual(c7["quotaSource"], "google_ls")
-        self.assertEqual(c7["familyRemainingPct"], 100.0)
-        self.assertEqual(c7["resetInSec"], 0)
+        env = dict(os.environ)
+        env["PLUGIN_ROOT"] = str(PLUGIN_ROOT)
+        env["PLUGIN_DATA"] = str(pdata)
+        env["FQG_DISABLE_LS"] = "1"
 
-    def test_weekly_baseline_50_50_split_and_auto_reset(self) -> None:
-        # 1. Two 50% accounts: Admin + Friend
-        c, fr = _http(
-            "POST",
-            f"{self.base}/api/v1/admin/accounts",
-            {"displayName": "Friend", "gemini5hPct": 50.0, "gemini7dPct": 50.0},
-            headers={"X-Admin-Token": self.admin_token},
+        reqs = "\n".join(
+            [
+                json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}),
+                json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+                json.dumps({"jsonrpc": "2.0", "id": 3, "method": "resources/read", "params": {"uri": "ui://family-quota-guard/app.html"}}),
+                json.dumps({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "client_login", "arguments": {"serverUrl": self.base, "login": "admin", "password": "AdminPassword1!"}}}),
+                json.dumps({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "open_quota_guard", "arguments": {}}}),
+                json.dumps({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "admin_export_bundle", "arguments": {}}}),
+                json.dumps({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "client_logout", "arguments": {}}}),
+            ]
+        ) + "\n"
+        pmcp = subprocess.run(
+            [sys.executable, "-u", str(PLUGIN_ROOT / "mcp" / "quota_mcp.py"), f"--data-dir={pdata}"],
+            input=reqs,
+            text=True,
+            capture_output=True,
+            env=env,
+            encoding="utf-8",
         )
-        self.assertEqual(c, 201)
-        fr_id = fr["account"]["id"]
+        self.assertEqual(pmcp.returncode, 0, pmcp.stderr)
+        lines = [json.loads(line) for line in pmcp.stdout.strip().splitlines()]
+        self.assertEqual(len(lines), 7)
+        tool_names = {t["name"] for t in lines[1]["result"]["tools"]}
+        for expected in ("client_login", "client_logout", "admin_update_cluster", "admin_export_bundle", "admin_import_bundle", "admin_pull_from_server"):
+            self.assertIn(expected, tool_names)
+        html = lines[2]["result"]["contents"][0]["text"]
+        self.assertIn("Family Quota Guard", html)
+        self.assertLess(len(html.encode("utf-8")), 1_048_576)
+        self.assertTrue(lines[3]["result"]["structuredContent"]["ok"])
+        self.assertNotIn(adm_tok, lines[3]["result"]["content"][0]["text"])
+        self.assertNotIn(adm_tok, lines[4]["result"]["content"][0]["text"])
+        bundle = lines[5]["result"]["structuredContent"]["bundle"]
+        self.assertEqual(bundle["version"], "4.0.0")
+        self.assertEqual(len(bundle["accounts"]), 2)
+        self.assertTrue(lines[6]["result"]["structuredContent"]["ok"])
 
-        now_ts = time.time()
-        reset_5h = utc_iso(now_ts + 3 * 3600)
-        reset_7d = utc_iso(now_ts + 36 * 3600)
-
-        # 2. Live 7d remaining = 36.0% (64.0% used)
-        c, _ = _http(
-            "POST",
-            f"{self.base}/api/v1/admin/calibrate",
-            {
-                "lsSnapshot": {
-                    "googleEmail": "owner@gmail.com",
-                    "buckets": {
-                        "gemini": {
-                            "5h": {"remainingFraction": 0.80, "resetTime": reset_5h},
-                            "7d": {"remainingFraction": 0.36, "resetTime": reset_7d},
-                        }
-                    },
-                }
-            },
-            headers={"X-Admin-Token": self.admin_token},
-        )
-        self.assertEqual(c, 200)
-
-        # 3. Seed 50/50 baseline split for 7d
-        c, _ = _http(
-            "POST",
-            f"{self.base}/api/v1/admin/calibrate",
-            {"seedBaselineSplit": {"bucket": "gemini", "window": "7d", "accountIds": ["admin", fr_id]}},
-            headers={"X-Admin-Token": self.admin_token},
-        )
-        self.assertEqual(c, 200)
-
-        _, ov1 = _http("GET", f"{self.base}/api/v1/admin/overview", headers={"X-Admin-Token": self.admin_token})
-        adm1 = next(a for a in ov1["overview"]["accounts"] if a["id"] == "admin")
-        fr1 = next(a for a in ov1["overview"]["accounts"] if a["id"] == fr_id)
-        self.assertAlmostEqual(adm1["gemini"]["weekly7d"]["planPct"], 32.0, delta=0.1)
-        self.assertAlmostEqual(adm1["gemini"]["weekly7d"]["personalPct"], 64.0, delta=0.1)
-        self.assertAlmostEqual(fr1["gemini"]["weekly7d"]["planPct"], 32.0, delta=0.1)
-        self.assertAlmostEqual(fr1["gemini"]["weekly7d"]["personalPct"], 64.0, delta=0.1)
-
-        # 4. Post-anchor usage by Admin (+3.2u / 320u = +1.0% of plan) with LS dropping 36.0% -> 35.0%
-        time.sleep(0.1)
-        ev_ts = time.time()
-        time.sleep(0.05)
-        c, _ = _http(
-            "POST",
-            f"{self.base}/api/v1/client/check",
-            {
-                "deviceId": "dev_adm_w7",
-                "events": [
-                    {
-                        "event_id": "ev_w7_post_1",
-                        "conv_id": "c_w7",
-                        "ts": ev_ts,
-                        "raw_model": "gemini-4-neon",
-                        "model_label": "Gemini 4 Neon",
-                        "bucket": "gemini",
-                        "input_tokens": 0,
-                        "cache_read_tokens": 0,
-                        "output_tokens": 320000,
-                        "quota_units": 3.2,
-                    }
-                ],
-                "lsSnapshot": {
-                    "googleEmail": "owner@gmail.com",
-                    "buckets": {
-                        "gemini": {
-                            "5h": {"remainingFraction": 0.78, "resetTime": reset_5h},
-                            "7d": {"remainingFraction": 0.35, "resetTime": reset_7d},
-                        }
-                    },
-                },
-            },
-            headers={"X-Account-Token": self.admin_acct_token},
-        )
-        self.assertEqual(c, 200)
-        _, ov2 = _http("GET", f"{self.base}/api/v1/admin/overview", headers={"X-Admin-Token": self.admin_token})
-        adm2 = next(a for a in ov2["overview"]["accounts"] if a["id"] == "admin")
-        fr2 = next(a for a in ov2["overview"]["accounts"] if a["id"] == fr_id)
-        self.assertAlmostEqual(adm2["gemini"]["weekly7d"]["planPct"], 33.0, delta=0.2)
-        self.assertAlmostEqual(fr2["gemini"]["weekly7d"]["planPct"], 32.0, delta=0.1)
-
-        # 5. Next weekly cycle starts (new resetTime, remainingFraction = 1.0) -> auto-resets both to 0.0%
-        next_reset_7d = utc_iso(now_ts + 7 * 86400)
-        c, _ = _http(
-            "POST",
-            f"{self.base}/api/v1/admin/calibrate",
-            {
-                "lsSnapshot": {
-                    "googleEmail": "owner@gmail.com",
-                    "buckets": {
-                        "gemini": {
-                            "5h": {"remainingFraction": 1.0, "resetTime": "1970-01-01T00:00:00Z"},
-                            "7d": {"remainingFraction": 1.0, "resetTime": next_reset_7d},
-                        }
-                    },
-                }
-            },
-            headers={"X-Admin-Token": self.admin_token},
-        )
-        self.assertEqual(c, 200)
-        _, ov3 = _http("GET", f"{self.base}/api/v1/admin/overview", headers={"X-Admin-Token": self.admin_token})
-        adm3 = next(a for a in ov3["overview"]["accounts"] if a["id"] == "admin")
-        fr3 = next(a for a in ov3["overview"]["accounts"] if a["id"] == fr_id)
-        self.assertEqual(adm3["gemini"]["weekly7d"]["planPct"], 0.0)
-        self.assertEqual(adm3["gemini"]["weekly7d"]["personalPct"], 0.0)
-        self.assertEqual(fr3["gemini"]["weekly7d"]["planPct"], 0.0)
-        self.assertEqual(fr3["gemini"]["weekly7d"]["personalPct"], 0.0)
-
-    def test_local_pre_task_token_estimator(self) -> None:
-        from shared.quota_core import estimate_task_cost
-
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
-            tpath = Path(td) / "transcript.jsonl"
-            tpath.write_text(
-                json.dumps({
-                    "type": "PLANNER_RESPONSE",
-                    "status": "DONE",
-                    "model": "gemini-4-neon-high",
-                    "input_tokens": 5000,
-                    "cache_read_tokens": 120000,
-                    "output_tokens": 1500,
-                }) + "\n",
-                encoding="utf-8",
-            )
-            est = estimate_task_cost(
-                "gemini-4-neon-high",
-                user_prompt="Сделай рефакторинг и прогони все тесты",
-                transcript_path=tpath,
-                pct_per_unit_5h=1.2,
-                pct_per_unit_7d=0.4,
-            )
-            self.assertEqual(est["bucket"], "gemini")
-            self.assertEqual(est["complexity"], "high")
-            self.assertGreaterEqual(est["contextTokens"], 126500)
-            self.assertGreater(est["estUncachedTokens"], 15000)
-            self.assertGreater(est["estPlanPct5h"], 0.0)
-            self.assertGreater(est["estPlanPct7d"], 0.0)
-
-            # Test pre-flight block when projected task % exceeds remaining Google pool
-            c, cr = _http(
+    def test_python_to_python_pull_and_redirect(self) -> None:
+        adm_tok, _, dell_tok, _ = self._setup_admin_and_dellsin()
+        vm_dir = Path(self.tmp.name) / "vm_data"
+        vm_srv = create_server("127.0.0.1", 0, vm_dir)
+        vm_url = f"http://127.0.0.1:{vm_srv.server_address[1]}"
+        threading.Thread(target=vm_srv.serve_forever, daemon=True).start()
+        try:
+            # First pull into empty VM using login + password
+            c, _ = _http("POST", f"{vm_url}/api/v1/auth/setup", {"login": "temp", "password": "TempPassword1!"})
+            self.assertEqual(c, 200)
+            _, temp_login = _http("POST", f"{vm_url}/api/v1/auth/login", {"login": "temp", "password": "TempPassword1!"})
+            c, pulled = _http(
                 "POST",
-                f"{self.base}/api/v1/admin/accounts",
-                {"displayName": "PreflightUser", "enforcementMode": "hard_block"},
-                headers={"X-Admin-Token": self.admin_token},
+                f"{vm_url}/api/v1/admin/pull-from-server",
+                {"sourceServerUrl": self.base, "login": "admin", "password": "AdminPassword1!"},
+                headers={"X-Admin-Token": temp_login["sessionToken"]},
             )
-            self.assertEqual(c, 201)
-            tok = cr["accountToken"]
-            now_ts = time.time()
-            _http(
-                "POST",
-                f"{self.base}/api/v1/admin/calibrate",
-                {
-                    "lsSnapshot": {
-                        "googleEmail": "owner@gmail.com",
-                        "buckets": {
-                            "gemini": {
-                                "5h": {"remainingFraction": 0.001, "resetTime": utc_iso(now_ts + 3600)},
-                                "7d": {"remainingFraction": 0.50, "resetTime": utc_iso(now_ts + 86400)},
-                            }
-                        },
-                    }
-                },
-                headers={"X-Admin-Token": self.admin_token},
+            self.assertEqual(c, 200, pulled)
+            self.assertEqual(pulled["importedAccounts"], 2)
+
+            # Set redirect on primary -> VM
+            c, _ = _http(
+                "PATCH",
+                f"{self.base}/api/v1/admin/cluster",
+                {"redirectServerUrl": vm_url},
+                headers={"X-Admin-Token": adm_tok},
             )
-            pdata = Path(td) / "pdata"
+            self.assertEqual(c, 200)
+
+            # Client sync auto-jumps to vm_url and persists it in client-config.json
+            pdata = Path(self.tmp.name) / "pdata_redir"
             pdata.mkdir(parents=True)
             (pdata / "client-config.json").write_text(
-                json.dumps({"serverUrl": self.base, "accountToken": tok, "offlineBehavior": "use_cache"}),
+                json.dumps({"serverUrl": self.base, "login": "dellsin", "accountToken": dell_tok}),
                 encoding="utf-8",
             )
-            env = dict(os.environ)
-            env["HOME"] = td
-            env["USERPROFILE"] = td
-            env["PLUGIN_ROOT"] = str(PLUGIN_ROOT)
-            env["PLUGIN_DATA"] = str(pdata)
-            env["FQG_DISABLE_LS"] = "1"
-            p = subprocess.run(
-                [sys.executable, str(PLUGIN_ROOT / "hooks" / "quota_hook.py"), "pre_invocation"],
-                input=json.dumps({
-                    "conversationId": "conv-pf",
-                    "modelName": "gemini-4-neon-high",
-                    "lastUserInput": "Сделай рефакторинг и деплой всех модулей",
-                    "transcriptPath": str(tpath),
-                }),
-                text=True,
-                capture_output=True,
-                env=env,
-                encoding="utf-8",
-            )
-            self.assertEqual(p.returncode, 0)
-            out = json.loads(p.stdout)
-            self.assertEqual(out.get("terminationBehavior"), "terminate")
-            self.assertTrue((pdata / "last-task-estimate.json").is_file())
+            res = sync_with_server(pdata, model_name="gemini-4-neon", timeout=5.0)
+            self.assertTrue(res.get("online"), res)
+            cfg_after = load_client_config(pdata)
+            self.assertEqual(cfg_after["serverUrl"], vm_url)
+
+            # Both users can log in on VM with original passwords
+            c, dl = _http("POST", f"{vm_url}/api/v1/auth/login", {"login": "dellsin", "password": "DellsinPassword1!"})
+            self.assertEqual(c, 200)
+            self.assertEqual(dl["sessionToken"], dell_tok)
+        finally:
+            vm_srv.shutdown()
+            vm_srv.server_close()
+            vm_srv.db.close()
+
+    def test_ls_delta_computation(self) -> None:
+        r5 = utc_iso(time.time() + 3600)
+        pre = {"buckets": {"gemini": {"5h": {"remainingFraction": 0.90, "resetTime": r5}}}}
+        post = {"buckets": {"gemini": {"5h": {"remainingFraction": 0.82, "resetTime": r5}}}}
+        deltas, any_nz = compute_ls_deltas(pre, post)
+        self.assertTrue(any_nz)
+        self.assertAlmostEqual(deltas["gemini"]["5h"], 8.0, places=2)
 
 
 if __name__ == "__main__":

@@ -1,17 +1,13 @@
 #!/usr/bin/env python3
-"""Family Quota Guard — stdio JSON-RPC 2.0 MCP App Server."""
+"""Family Quota Guard v4.0 — stdio JSON-RPC 2.0 MCP App Server."""
 
 from __future__ import annotations
 
 import json
-import os
-import socket
 import sys
-import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 UI_HTML_PATH = PLUGIN_ROOT / "ui" / "dist" / "app.html"
@@ -20,10 +16,13 @@ if str(PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT))
 
 from shared.client_sync import (  # noqa: E402
-    _snapshot_has_expired_window,
+    DEFAULT_BACKUP_URL,
+    DEFAULT_PRIMARY_URL,
+    PLUGIN_VERSION,
     http_req_failover,
     load_client_config,
-    load_json,
+    login_with_password,
+    logout_client,
     probe_antigravity_ls,
     resolve_data_dir,
     save_client_config,
@@ -33,7 +32,6 @@ from shared.quota_core import format_duration_ru  # noqa: E402
 
 APP_URI = "ui://family-quota-guard/app.html"
 MIME_MCP_APP = "text/html;profile=mcp-app"
-
 DATA_DIR = resolve_data_dir(sys.argv)
 
 
@@ -45,13 +43,13 @@ def _save_config(cfg: dict[str, Any]) -> None:
     save_client_config(DATA_DIR, cfg)
 
 
-def _sync_and_fetch_member(force_ls: bool = False, include_weekly: str = "background") -> dict[str, Any]:
+def _sync_and_fetch_member(force_ls: bool = False) -> dict[str, Any]:
     res = sync_with_server(
         DATA_DIR,
         model_name="",
         is_subagent_heavy=False,
         force_ls=force_ls,
-        include_weekly=include_weekly,
+        is_turn_sync=False,
         timeout=6.0,
     )
     return {
@@ -63,16 +61,8 @@ def _sync_and_fetch_member(force_ls: bool = False, include_weekly: str = "backgr
         "connection": res.get("connection"),
         "account": res.get("account"),
         "lsSnapshot": res.get("lsSnapshot"),
-        "lastTaskEstimate": res.get("lastTaskEstimate"),
         "device": res.get("device"),
     }
-
-
-def _resolve_admin_cred(args: dict[str, Any]) -> tuple[str, str]:
-    cfg = _load_config()
-    server_url = str(cfg.get("serverUrl") or "http://127.0.0.1:8787").rstrip("/")
-    cred = str(args.get("adminToken") or cfg.get("adminToken") or "").strip()
-    return server_url, cred
 
 
 def _admin_req(
@@ -80,11 +70,11 @@ def _admin_req(
     path: str,
     args: dict[str, Any],
     payload: dict[str, Any] | None = None,
-    timeout: float = 5.0,
+    timeout: float = 8.0,
 ) -> tuple[int, dict[str, Any]]:
     cfg = _load_config()
     if not str(cfg.get("serverUrl") or "").strip():
-        cfg["serverUrl"] = "http://127.0.0.1:8787"
+        cfg["serverUrl"] = DEFAULT_PRIMARY_URL
     code, resp, _ = http_req_failover(
         cfg,
         method,
@@ -108,7 +98,7 @@ TOOLS_SPEC = [
     {
         "name": "open_quota_guard",
         "title": "Family Quota Guard",
-        "description": "Открыть панель контроля семейных лимитов Google AI Ultra (5x) для Gemini и Claude/GPT, включая счётчик участника, калибровку реальных лимитов и админ-панель.",
+        "description": "Открыть панель контроля семейных лимитов Google AI Ultra напрямую по данным Google (5ч и 7д для Gemini и Claude/GPT), вход по логину и паролю, админ-панель и миграция на ВМ.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -132,43 +122,63 @@ TOOLS_SPEC = [
     },
     {
         "name": "calibrate_quota",
-        "title": "Calibrate Subscription Quota",
-        "description": "Откалибровать реальные лимиты подписки (Gemini / Claude). По умолчанию (без аргументов или autoFromLs=true) автоматически считывает точные остатки и resetTime напрямую из Antigravity Language Server. Также поддерживает текст /usage или ручные проценты.",
+        "title": "Sync Quota From Google",
+        "description": "Считать актуальные 5ч/7д проценты напрямую из локального Antigravity Language Server и отправить на сервер (либо задать вручную по тексту /usage).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "autoFromLs": {"type": "boolean", "description": "Автоматически откалибровать через Antigravity LS (по умолчанию true, если не задан usageText/ручные %)."},
-                "usageText": {"type": "string", "description": "Текст /usage или сводка вроде 'Gemini: 72% 3ч 40м, Claude: 95% 4ч 50м'."},
+                "autoFromLs": {"type": "boolean"},
+                "usageText": {"type": "string"},
                 "bucket": {"type": "string", "enum": ["gemini", "claudeGpt"]},
                 "remaining5hPct": {"type": "number", "minimum": 0, "maximum": 100},
                 "remaining7dPct": {"type": "number", "minimum": 0, "maximum": 100},
-                "reset5hText": {"type": "string", "description": "Время до сброса 5ч, напр. '3ч 40м'."},
-                "reset7dText": {"type": "string", "description": "Время до сброса 7д, напр. '4д 2ч'."},
+                "reset5hText": {"type": "string"},
+                "reset7dText": {"type": "string"},
                 "resetCalibration": {"type": "boolean"},
             },
             "additionalProperties": False,
         },
     },
     {
+        "name": "client_login",
+        "title": "Client Login",
+        "description": "App-only: login with login + password and store session token locally.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "login": {"type": "string"},
+                "password": {"type": "string"},
+                "serverUrl": {"type": "string"},
+                "backupServerUrl": {"type": "string"},
+            },
+            "required": ["login", "password"],
+            "additionalProperties": False,
+        },
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "client_logout",
+        "title": "Client Logout",
+        "description": "App-only: clear stored credentials from this PC.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
         "name": "get_member_snapshot",
         "title": "Get Member Snapshot",
-        "description": "App-only: sync local transcripts and fetch live member quota snapshot.",
+        "description": "App-only: read live Google LS quota and sync with server.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
         "_meta": {"ui": {"visibility": ["app"]}},
     },
     {
         "name": "save_client_config",
         "title": "Save Client Config",
-        "description": "App-only: save serverUrl, fallbackServers, accountToken, offlineBehavior.",
+        "description": "App-only: update serverUrl, backupServerUrl, offlineBehavior.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "serverUrl": {"type": "string"},
-                "fallbackServers": {
-                    "type": ["array", "string"],
-                    "items": {"type": "string"},
-                },
-                "accountToken": {"type": "string"},
+                "backupServerUrl": {"type": "string"},
                 "offlineBehavior": {"type": "string", "enum": ["use_cache", "fail_closed", "fail_open"]},
             },
             "additionalProperties": False,
@@ -178,12 +188,13 @@ TOOLS_SPEC = [
     {
         "name": "admin_auth",
         "title": "Admin Authenticate",
-        "description": "App-only: verify admin token/PIN and optionally remember on this PC.",
+        "description": "App-only: verify admin session or login with admin login + password.",
         "inputSchema": {
             "type": "object",
             "properties": {
+                "login": {"type": "string"},
+                "password": {"type": "string"},
                 "adminToken": {"type": "string"},
-                "remember": {"type": "boolean"},
                 "logout": {"type": "boolean"},
             },
             "additionalProperties": False,
@@ -194,24 +205,20 @@ TOOLS_SPEC = [
         "name": "admin_get_overview",
         "title": "Admin Overview",
         "description": "App-only: fetch full family overview.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {"adminToken": {"type": "string"}},
-            "additionalProperties": False,
-        },
+        "inputSchema": {"type": "object", "properties": {"adminToken": {"type": "string"}}, "additionalProperties": False},
         "_meta": {"ui": {"visibility": ["app"]}},
     },
     {
         "name": "admin_create_account",
         "title": "Admin Create Account",
-        "description": "App-only: create a new family member account.",
+        "description": "App-only: create a new family member with login and password.",
         "inputSchema": {"type": "object", "additionalProperties": True},
         "_meta": {"ui": {"visibility": ["app"]}},
     },
     {
         "name": "admin_update_account",
         "title": "Admin Update Account",
-        "description": "App-only: update family member quotas, mode, or status.",
+        "description": "App-only: update member login, password, quotas, mode, or status.",
         "inputSchema": {"type": "object", "additionalProperties": True},
         "_meta": {"ui": {"visibility": ["app"]}},
     },
@@ -219,13 +226,6 @@ TOOLS_SPEC = [
         "name": "admin_delete_account",
         "title": "Admin Delete Account",
         "description": "App-only: delete a family member account.",
-        "inputSchema": {"type": "object", "additionalProperties": True},
-        "_meta": {"ui": {"visibility": ["app"]}},
-    },
-    {
-        "name": "admin_rotate_token",
-        "title": "Admin Rotate Token",
-        "description": "App-only: rotate account token.",
         "inputSchema": {"type": "object", "additionalProperties": True},
         "_meta": {"ui": {"visibility": ["app"]}},
     },
@@ -239,7 +239,7 @@ TOOLS_SPEC = [
     {
         "name": "admin_set_usage",
         "title": "Admin Set Usage",
-        "description": "Manually set used quota (% of total plan) for an account across 5h/7d windows.",
+        "description": "Manually set used quota (% of total Google plan) for an account across 5h/7d windows.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -258,35 +258,63 @@ TOOLS_SPEC = [
     {
         "name": "admin_update_subscription",
         "title": "Admin Update Subscription",
-        "description": "App-only: update subscription plan, defaults, or admin PIN.",
+        "description": "App-only: update subscription plan or defaults.",
+        "inputSchema": {"type": "object", "additionalProperties": True},
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "admin_update_cluster",
+        "title": "Admin Update Cluster",
+        "description": "App-only: configure backupServerUrl, backupSyncSecret, redirectServerUrl, and optionally mirror now.",
+        "inputSchema": {"type": "object", "additionalProperties": True},
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "admin_export_bundle",
+        "title": "Admin Export Bundle",
+        "description": "App-only: export full server state bundle JSON.",
+        "inputSchema": {"type": "object", "additionalProperties": True},
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "admin_import_bundle",
+        "title": "Admin Import Bundle",
+        "description": "App-only: import state bundle JSON.",
+        "inputSchema": {"type": "object", "additionalProperties": True},
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "admin_pull_from_server",
+        "title": "Admin Pull From Server",
+        "description": "App-only: migrate full state from another server.",
         "inputSchema": {"type": "object", "additionalProperties": True},
         "_meta": {"ui": {"visibility": ["app"]}},
     },
     {
         "name": "admin_calibrate",
-        "title": "Admin Calibrate Subscription",
-        "description": "App-only: calibrate real subscription limits from remaining % or /usage text.",
+        "title": "Admin Calibrate",
+        "description": "App-only: sync manual Google remaining % or /usage text.",
         "inputSchema": {"type": "object", "additionalProperties": True},
         "_meta": {"ui": {"visibility": ["app"]}},
     },
     {
         "name": "admin_auto_calibrate_ls",
-        "title": "Admin Auto Calibrate LS",
-        "description": "App-only: probe local Antigravity Language Server and calibrate subscription limits.",
+        "title": "Admin Sync Local LS",
+        "description": "App-only: read local Antigravity Language Server and push to server.",
         "inputSchema": {"type": "object", "additionalProperties": True},
         "_meta": {"ui": {"visibility": ["app"]}},
     },
     {
         "name": "admin_update_device",
         "title": "Admin Update Device",
-        "description": "App-only: enable/disable or rename a device on an account.",
+        "description": "App-only: pause/enable or rename a device.",
         "inputSchema": {"type": "object", "additionalProperties": True},
         "_meta": {"ui": {"visibility": ["app"]}},
     },
     {
         "name": "admin_delete_device",
         "title": "Admin Delete Device",
-        "description": "App-only: remove a device record from an account.",
+        "description": "App-only: remove a device record.",
         "inputSchema": {"type": "object", "additionalProperties": True},
         "_meta": {"ui": {"visibility": ["app"]}},
     },
@@ -319,13 +347,12 @@ def handle_message(msg: dict[str, Any]) -> None:
         return
 
     if method == "initialize":
-        client_ver = params.get("protocolVersion") or "2025-03-26"
         _reply(
             req_id,
             {
-                "protocolVersion": client_ver,
+                "protocolVersion": params.get("protocolVersion") or "2025-03-26",
                 "capabilities": {"tools": {}, "resources": {}},
-                "serverInfo": {"name": "family-quota-guard", "version": "3.0.0"},
+                "serverInfo": {"name": "family-quota-guard", "version": PLUGIN_VERSION},
             },
         )
         return
@@ -346,7 +373,7 @@ def handle_message(msg: dict[str, Any]) -> None:
                     {
                         "uri": APP_URI,
                         "name": "Family Quota Guard UI",
-                        "description": "Member quota dashboard and Admin panel for family Ultra 5x limits.",
+                        "description": "Direct Google quota dashboard & Admin panel (v4.0).",
                         "mimeType": MIME_MCP_APP,
                         "_meta": {"ui": {"prefersBorder": False}},
                     }
@@ -356,9 +383,8 @@ def handle_message(msg: dict[str, Any]) -> None:
         return
 
     if method == "resources/read":
-        uri = params.get("uri")
-        if uri != APP_URI:
-            _error(req_id, -32602, f"Unknown resource URI: {uri}")
+        if params.get("uri") != APP_URI:
+            _error(req_id, -32602, f"Unknown resource URI: {params.get('uri')}")
             return
         _reply(
             req_id,
@@ -380,11 +406,7 @@ def handle_message(msg: dict[str, Any]) -> None:
         args = params.get("arguments") or {}
 
         if name == "open_quota_guard":
-            ls_cached = load_json(DATA_DIR / "ls-snapshot.json", {})
-            weekly_ts = float(ls_cached.get("weeklyCapturedTs") or 0.0) if isinstance(ls_cached, dict) else 0.0
-            expired = _snapshot_has_expired_window(ls_cached, time.time())
-            inc_wk = "sync" if (expired or not weekly_ts or (time.time() - weekly_ts) > 60.0) else "background"
-            snap = _sync_and_fetch_member(include_weekly=inc_wk)
+            snap = _sync_and_fetch_member(force_ls=True)
             acc = snap.get("account")
             if acc:
                 g5 = acc["gemini"]["session5h"]
@@ -395,113 +417,74 @@ def handle_message(msg: dict[str, Any]) -> None:
                 g7_rst = format_duration_ru(g7.get("resetInSec", 0)) if g7.get("resetInSec", 0) > 0 else "—"
                 summary = (
                     f"Family Quota Guard ({acc['displayName']}): "
-                    f"Gemini 5ч {g5['personalPct']}% (пул {g5['familyRemainingPct']}% ост., сброс {g5_rst}), "
-                    f"7д {g7['personalPct']}% (пул {g7['familyRemainingPct']}% ост., сброс {g7_rst}); "
-                    f"Claude/GPT 5ч {c5['personalPct']}% (пул {c5['familyRemainingPct']}% ост.), "
-                    f"7д {c7['personalPct']}% (пул {c7['familyRemainingPct']}% ост.). "
+                    f"Gemini 5ч {g5['planPct']}%/{g5['sharePct']}% (пул {g5['familyRemainingPct']}% ост., сброс {g5_rst}), "
+                    f"7д {g7['planPct']}%/{g7['sharePct']}% (пул {g7['familyRemainingPct']}% ост., сброс {g7_rst}); "
+                    f"Claude/GPT 5ч {c5['planPct']}% (пул {c5['familyRemainingPct']}% ост.), "
+                    f"7д {c7['planPct']}% (пул {c7['familyRemainingPct']}% ост.). "
                     f"Режим: {acc['enforcementMode']}."
                 )
             else:
-                summary = f"Family Quota Guard: подключение не завершено ({snap.get('serverError') or 'настройте во вкладке Подключение'})."
+                summary = f"Family Quota Guard: {snap.get('serverError') or 'войдите по логину и паролю во вкладке Подключение'}."
             _reply(req_id, _tool_ok(summary, snap))
             return
 
-        if name == "calibrate_quota":
-            server_url, cred = _resolve_admin_cred({})
-            if not cred:
-                _reply(
-                    req_id,
-                    _tool_ok(
-                        "На этом ПК не сохранён Admin Token. Откройте Family Quota Guard -> «Админ-панель», войдите с галочкой «Запомнить на этом ПК», затем повторите калибровку.",
-                        {"ok": False, "error": "adminToken not stored locally"},
-                    ),
-                )
-                return
-            payload = {k: v for k, v in args.items()}
-            has_manual = any(
-                k in payload and payload[k] not in (None, "")
-                for k in ("usageText", "remaining5hPct", "remaining7dPct", "reset5hText", "reset7dText", "resetCalibration")
+        if name == "client_login":
+            res = login_with_password(
+                DATA_DIR,
+                str(args.get("serverUrl") or ""),
+                str(args.get("backupServerUrl") or ""),
+                str(args.get("login") or ""),
+                str(args.get("password") or ""),
             )
-            use_ls = bool(payload.pop("autoFromLs", not has_manual))
-            if use_ls and not has_manual:
-                ls_snap = probe_antigravity_ls(DATA_DIR, force=True, include_weekly="sync", allow_cli_without_ls=True)
-                if not ls_snap:
-                    _reply(
-                        req_id,
-                        _tool_ok(
-                            "Не удалось получить данные от локального Antigravity Language Server (нет ANTIGRAVITY_LS_ADDRESS / сессия недоступна). Можно выполнить ручную калибровку по /usage.",
-                            {"ok": False, "error": "LS unavailable"},
-                        ),
-                    )
-                    return
-                payload = {"lsSnapshot": ls_snap}
+            if not res.get("ok"):
+                _reply(req_id, _tool_ok(res.get("error", "Ошибка входа"), res))
+                return
+            snap = _sync_and_fetch_member(force_ls=True)
+            _reply(req_id, _tool_ok("Выполнен вход", {"ok": True, "isAdmin": res.get("isAdmin"), "overview": res.get("overview"), "snapshot": snap}))
+            return
 
-            code, resp = _admin_req("POST", "/api/v1/admin/calibrate", args, payload)
-            if code != 200 or not resp.get("ok"):
-                _reply(req_id, _tool_ok(f"Ошибка калибровки: {resp.get('error', f'HTTP {code}')}", {"ok": False, **resp}))
-                return
-            ov = resp.get("overview") or {}
-            sub = ov.get("subscription") or resp.get("subscription") or {}
-            g = sub.get("gemini") or {}
-            c = sub.get("claudeGpt") or {}
-            results = sub.get("lastCalibrationResult") or []
-            res_str = ", ".join(
-                f"{r.get('bucket', '')}:{r.get('window')}: метод={r.get('method')}, лимит={r.get('newLimit')}u, смещение={r.get('baselineOffset')}u, точность={r.get('confidence')}%"
-                for r in results
-            )
-            summary = (
-                f"Калибровка выполнена ({res_str or 'обновлено'}). "
-                f"Gemini: 5ч={g.get('limit5h')}u (точность {g.get('confidence5h', 0)}%, ост. {g.get('live5hRemainingPct', '—')}%), "
-                f"7д={g.get('limit7d')}u (точность {g.get('confidence7d', 0)}%, ост. {g.get('live7dRemainingPct', '—')}%); "
-                f"Claude/GPT: 5ч={c.get('limit5h')}u (точность {c.get('confidence5h', 0)}%, ост. {c.get('live5hRemainingPct', '—')}%), "
-                f"7д={c.get('limit7d')}u (точность {c.get('confidence7d', 0)}%, ост. {c.get('live7dRemainingPct', '—')}%)."
-            )
-            _reply(req_id, _tool_ok(summary, {"ok": True, "subscription": sub}))
+        if name == "client_logout":
+            logout_client(DATA_DIR)
+            _reply(req_id, _tool_ok("Выход выполнен", {"ok": True, "snapshot": _sync_and_fetch_member(force_ls=False)}))
             return
 
         if name == "get_member_snapshot":
-            _reply(req_id, _tool_ok("ok", _sync_and_fetch_member(include_weekly="background")))
+            _reply(req_id, _tool_ok("ok", _sync_and_fetch_member(force_ls=True)))
             return
 
         if name == "save_client_config":
             cfg = _load_config()
             if "serverUrl" in args and str(args["serverUrl"]).strip():
                 cfg["serverUrl"] = str(args["serverUrl"]).strip().rstrip("/")
-            if "fallbackServers" in args:
-                raw_fb = args["fallbackServers"]
-                if isinstance(raw_fb, str):
-                    items = [p.strip() for p in raw_fb.replace(";", "\n").replace(",", "\n").splitlines()]
-                elif isinstance(raw_fb, list):
-                    items = [str(p).strip() for p in raw_fb]
+            if "backupServerUrl" in args:
+                bu = str(args["backupServerUrl"] or "").strip().rstrip("/")
+                if bu and bu != cfg.get("serverUrl"):
+                    cfg["backupServerUrl"] = bu
                 else:
-                    items = []
-                existing_meta: dict[str, dict[str, Any]] = {}
-                for old in cfg.get("fallbackServers") or []:
-                    if isinstance(old, dict) and old.get("serverUrl"):
-                        existing_meta[str(old["serverUrl"]).strip().rstrip("/")] = old
-                primary_u = str(cfg.get("serverUrl") or "").strip().rstrip("/")
-                seen_fb: set[str] = set()
-                new_fb: list[dict[str, Any]] = []
-                for item in items:
-                    u = item.rstrip("/")
-                    if not u or u == primary_u or u in seen_fb:
-                        continue
-                    seen_fb.add(u)
-                    entry: dict[str, Any] = {"serverUrl": u}
-                    prev = existing_meta.get(u)
-                    if prev:
-                        if prev.get("accountToken"):
-                            entry["accountToken"] = str(prev["accountToken"])
-                        if prev.get("adminToken"):
-                            entry["adminToken"] = str(prev["adminToken"])
-                    new_fb.append(entry)
-                cfg["fallbackServers"] = new_fb
-            if "accountToken" in args and str(args["accountToken"]).strip():
-                cfg["accountToken"] = str(args["accountToken"]).strip()
+                    cfg.pop("backupServerUrl", None)
             if "offlineBehavior" in args:
                 cfg["offlineBehavior"] = str(args["offlineBehavior"])
+            cfg.pop("fallbackServers", None)
             _save_config(cfg)
-            _reply(req_id, _tool_ok("saved", _sync_and_fetch_member()))
+            _reply(req_id, _tool_ok("saved", _sync_and_fetch_member(force_ls=False)))
+            return
+
+        if name == "calibrate_quota":
+            cfg = _load_config()
+            if not str(cfg.get("adminToken") or "").strip():
+                _reply(req_id, _tool_ok("Войдите под администратором в Family Quota Guard.", {"ok": False, "error": "admin_required"}))
+                return
+            payload = {k: v for k, v in args.items()}
+            has_manual = any(payload.get(k) not in (None, "") for k in ("usageText", "remaining5hPct", "remaining7dPct", "resetCalibration"))
+            use_ls = bool(payload.pop("autoFromLs", not has_manual))
+            if use_ls and not has_manual:
+                ls_snap = probe_antigravity_ls(DATA_DIR, force=True)
+                if not ls_snap:
+                    _reply(req_id, _tool_ok("Локальный Antigravity Language Server не найден.", {"ok": False, "error": "LS unavailable"}))
+                    return
+                payload = {"lsSnapshot": ls_snap}
+            code, resp = _admin_req("POST", "/api/v1/admin/calibrate", args, payload)
+            _reply(req_id, _tool_ok("Калибровка выполнена" if code == 200 else str(resp.get("error")), {"ok": code == 200, **resp}))
             return
 
         if name == "admin_auth":
@@ -511,15 +494,25 @@ def handle_message(msg: dict[str, Any]) -> None:
                 _save_config(cfg)
                 _reply(req_id, _tool_ok("logged out", {"ok": True, "authenticated": False}))
                 return
+            if args.get("login") and args.get("password"):
+                cfg = _load_config()
+                res = login_with_password(
+                    DATA_DIR,
+                    str(cfg.get("serverUrl") or DEFAULT_PRIMARY_URL),
+                    str(cfg.get("backupServerUrl") or DEFAULT_BACKUP_URL),
+                    str(args["login"]),
+                    str(args["password"]),
+                )
+                if res.get("ok") and res.get("isAdmin"):
+                    _reply(req_id, _tool_ok("authenticated", {"ok": True, "authenticated": True, "overview": res.get("overview")}))
+                else:
+                    _reply(req_id, _tool_ok("auth failed", {"ok": False, "authenticated": False, "error": res.get("error") or "Нет прав администратора"}))
+                return
             code, resp = _admin_req("POST", "/api/v1/admin/verify", args, {})
             if code == 200 and resp.get("ok"):
-                if args.get("remember") and args.get("adminToken"):
-                    cfg = _load_config()
-                    cfg["adminToken"] = str(args["adminToken"]).strip()
-                    _save_config(cfg)
                 _reply(req_id, _tool_ok("authenticated", {"ok": True, "authenticated": True, "overview": resp.get("overview")}))
             else:
-                _reply(req_id, _tool_ok("auth failed", {"ok": False, "authenticated": False, "error": resp.get("error", "Неверный токен/PIN")}))
+                _reply(req_id, _tool_ok("auth failed", {"ok": False, "authenticated": False, "error": resp.get("error", "Требуется вход администратора")}))
             return
 
         if name == "admin_get_overview":
@@ -534,38 +527,27 @@ def handle_message(msg: dict[str, Any]) -> None:
             return
 
         if name == "admin_update_account":
-            acc_id = str(args.get("accountId") or "")
+            acc_id = quote(str(args.get("accountId") or ""), safe="")
             payload = {k: v for k, v in args.items() if k not in ("adminToken", "accountId")}
             code, resp = _admin_req("PATCH", f"/api/v1/admin/accounts/{acc_id}", args, payload)
             _reply(req_id, _tool_ok("ok" if code == 200 else "err", {"ok": code == 200, **resp}))
             return
 
         if name == "admin_delete_account":
-            acc_id = str(args.get("accountId") or "")
+            acc_id = quote(str(args.get("accountId") or ""), safe="")
             code, resp = _admin_req("DELETE", f"/api/v1/admin/accounts/{acc_id}", args)
             _reply(req_id, _tool_ok("ok" if code == 200 else "err", {"ok": code == 200, **resp}))
             return
 
-        if name == "admin_rotate_token":
-            acc_id = str(args.get("accountId") or "")
-            code, resp = _admin_req("POST", f"/api/v1/admin/accounts/{acc_id}/rotate-token", args, {})
-            _reply(req_id, _tool_ok("ok" if code == 200 else "err", {"ok": code == 200, **resp}))
-            return
-
         if name == "admin_reset_usage":
-            acc_id = str(args.get("accountId") or "")
-            payload = {"bucket": args.get("bucket", "both")}
-            code, resp = _admin_req("POST", f"/api/v1/admin/accounts/{acc_id}/reset-usage", args, payload)
+            acc_id = quote(str(args.get("accountId") or ""), safe="")
+            code, resp = _admin_req("POST", f"/api/v1/admin/accounts/{acc_id}/reset-usage", args, {"bucket": args.get("bucket", "both")})
             _reply(req_id, _tool_ok("ok" if code == 200 else "err", {"ok": code == 200, **resp}))
             return
 
         if name == "admin_set_usage":
-            acc_id = str(args.get("accountId") or "")
-            payload = {
-                k: args[k]
-                for k in ("gemini5hPlanPct", "gemini7dPlanPct", "claude5hPlanPct", "claude7dPlanPct")
-                if k in args
-            }
+            acc_id = quote(str(args.get("accountId") or ""), safe="")
+            payload = {k: args[k] for k in ("gemini5hPlanPct", "gemini7dPlanPct", "claude5hPlanPct", "claude7dPlanPct", "rebalance") if k in args}
             code, resp = _admin_req("POST", f"/api/v1/admin/accounts/{acc_id}/set-usage", args, payload)
             _reply(req_id, _tool_ok("ok" if code == 200 else "err", {"ok": code == 200, **resp}))
             return
@@ -576,6 +558,29 @@ def handle_message(msg: dict[str, Any]) -> None:
             _reply(req_id, _tool_ok("ok" if code == 200 else "err", {"ok": code == 200, **resp}))
             return
 
+        if name == "admin_update_cluster":
+            payload = {k: v for k, v in args.items() if k != "adminToken"}
+            code, resp = _admin_req("PATCH", "/api/v1/admin/cluster", args, payload)
+            _reply(req_id, _tool_ok("ok" if code == 200 else "err", {"ok": code == 200, **resp}))
+            return
+
+        if name == "admin_export_bundle":
+            code, resp = _admin_req("GET", "/api/v1/admin/state-bundle", args)
+            _reply(req_id, _tool_ok("ok" if code == 200 else "err", {"ok": code == 200, **resp}))
+            return
+
+        if name == "admin_import_bundle":
+            payload = {k: v for k, v in args.items() if k != "adminToken"}
+            code, resp = _admin_req("POST", "/api/v1/admin/state-bundle", args, payload)
+            _reply(req_id, _tool_ok("ok" if code == 200 else "err", {"ok": code == 200, **resp}))
+            return
+
+        if name == "admin_pull_from_server":
+            payload = {k: v for k, v in args.items() if k != "adminToken"}
+            code, resp = _admin_req("POST", "/api/v1/admin/pull-from-server", args, payload, timeout=15.0)
+            _reply(req_id, _tool_ok("ok" if code == 200 else "err", {"ok": code == 200, **resp}))
+            return
+
         if name == "admin_calibrate":
             payload = {k: v for k, v in args.items() if k != "adminToken"}
             code, resp = _admin_req("POST", "/api/v1/admin/calibrate", args, payload)
@@ -583,34 +588,25 @@ def handle_message(msg: dict[str, Any]) -> None:
             return
 
         if name == "admin_auto_calibrate_ls":
-            ls_snap = probe_antigravity_ls(DATA_DIR, force=True, include_weekly="sync", allow_cli_without_ls=True)
+            ls_snap = probe_antigravity_ls(DATA_DIR, force=True)
             if not ls_snap:
-                _reply(
-                    req_id,
-                    _tool_ok(
-                        "ls_unavailable",
-                        {
-                            "ok": False,
-                            "error": "Antigravity LS недоступен из процесса MCP. Запустите команду синхронизации в чате или выполните один запрос в IDE.",
-                        },
-                    ),
-                )
+                _reply(req_id, _tool_ok("ls_unavailable", {"ok": False, "error": "Локальный Antigravity LS не найден. Убедитесь, что Antigravity открыт."}))
                 return
             code, resp = _admin_req("POST", "/api/v1/admin/calibrate", args, {"lsSnapshot": ls_snap})
             _reply(req_id, _tool_ok("ok" if code == 200 else "err", {"ok": code == 200, "lsSnapshot": ls_snap, **resp}))
             return
 
         if name == "admin_update_device":
-            acc_id = str(args.get("accountId") or "")
-            dev_id = str(args.get("deviceId") or "")
+            acc_id = quote(str(args.get("accountId") or ""), safe="")
+            dev_id = quote(str(args.get("deviceId") or ""), safe="")
             payload = {k: v for k, v in args.items() if k not in ("adminToken", "accountId", "deviceId")}
             code, resp = _admin_req("PATCH", f"/api/v1/admin/accounts/{acc_id}/devices/{dev_id}", args, payload)
             _reply(req_id, _tool_ok("ok" if code == 200 else "err", {"ok": code == 200, **resp}))
             return
 
         if name == "admin_delete_device":
-            acc_id = str(args.get("accountId") or "")
-            dev_id = str(args.get("deviceId") or "")
+            acc_id = quote(str(args.get("accountId") or ""), safe="")
+            dev_id = quote(str(args.get("deviceId") or ""), safe="")
             code, resp = _admin_req("DELETE", f"/api/v1/admin/accounts/{acc_id}/devices/{dev_id}", args)
             _reply(req_id, _tool_ok("ok" if code == 200 else "err", {"ok": code == 200, **resp}))
             return

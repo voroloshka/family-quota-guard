@@ -1,6 +1,9 @@
-﻿param(
+param(
     [string]$ServerUrl = "",
+    [string]$BackupServerUrl = "",
     [string]$FallbackServerUrl = "",
+    [string]$Login = "",
+    [string]$Password = "",
     [string]$AccountToken = "",
     [string]$AdminToken = "",
     [string]$OfflineBehavior = "use_cache",
@@ -10,7 +13,17 @@
 
 $ErrorActionPreference = "Stop"
 $DefaultCloudUrl = "https://family-quota-guard.b14meequotares.workers.dev"
-$DefaultFallbackUrl = "https://family-quota-guard.b14meequota.workers.dev"
+$DefaultBackupUrl = "https://family-quota-guard.b14meequota.workers.dev"
+
+function ConvertFrom-SecureStringPlain([Security.SecureString]$Sec) {
+    if (-not $Sec) { return "" }
+    $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($Sec)
+    try {
+        return [Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
+    } finally {
+        [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
+    }
+}
 
 if ([string]::IsNullOrWhiteSpace($SourceDir)) {
     $SourceDir = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -39,10 +52,13 @@ foreach ($candPath in @($pluginDataCfgPath, $existingConfigPath)) {
     }
 }
 
-# Ensure target directory exists (in-place update works even while quota_mcp.py is running)
 New-Item -ItemType Directory -Path $targetDir -Force | Out-Null
 
-$itemsToCopy = @("plugin.json", "mcp_config.json", "hooks.json", "README.md", "QUICKSTART_RU.md", "install-easy.bat", "assets", "rules", "skills", "shared", "hooks", "mcp", "scripts")
+$itemsToCopy = @(
+    "plugin.json", "mcp_config.json", "hooks.json", "README.md", "QUICKSTART_RU.md",
+    "install-family-quota-guard.bat", "install-easy.bat",
+    "assets", "rules", "skills", "shared", "hooks", "mcp", "scripts"
+)
 foreach ($item in $itemsToCopy) {
     $src = Join-Path $SourceDir $item
     if (Test-Path -LiteralPath $src) {
@@ -91,11 +107,29 @@ $hooksRaw = $hooksRaw.Replace('"python hooks\\quota_hook.py', "`"$escapedPy hook
 $resolvedUrl = if (-not [string]::IsNullOrWhiteSpace($ServerUrl)) {
     $ServerUrl.TrimEnd("/")
 } elseif ($existingConfig -and $existingConfig.serverUrl) {
-    [string]$existingConfig.serverUrl
+    ([string]$existingConfig.serverUrl).TrimEnd("/")
 } else {
     $DefaultCloudUrl
 }
 
+$resolvedBackupUrl = if (-not [string]::IsNullOrWhiteSpace($BackupServerUrl)) {
+    $BackupServerUrl.TrimEnd("/")
+} elseif (-not [string]::IsNullOrWhiteSpace($FallbackServerUrl)) {
+    ($FallbackServerUrl -split "[,;]")[0].Trim().TrimEnd("/")
+} elseif ($existingConfig -and $existingConfig.backupServerUrl) {
+    ([string]$existingConfig.backupServerUrl).TrimEnd("/")
+} else {
+    $DefaultBackupUrl
+}
+
+$resolvedLogin = if (-not [string]::IsNullOrWhiteSpace($Login)) {
+    $Login.Trim().ToLower()
+} elseif ($existingConfig -and $existingConfig.login) {
+    ([string]$existingConfig.login).Trim().ToLower()
+} else {
+    ""
+}
+$resolvedPassword = $Password
 $resolvedAccTok = if (-not [string]::IsNullOrWhiteSpace($AccountToken)) {
     $AccountToken.Trim()
 } elseif ($existingConfig -and $existingConfig.accountToken) {
@@ -103,7 +137,6 @@ $resolvedAccTok = if (-not [string]::IsNullOrWhiteSpace($AccountToken)) {
 } else {
     ""
 }
-
 $resolvedAdmTok = if (-not [string]::IsNullOrWhiteSpace($AdminToken)) {
     $AdminToken.Trim()
 } elseif ($existingConfig -and $existingConfig.adminToken) {
@@ -111,63 +144,109 @@ $resolvedAdmTok = if (-not [string]::IsNullOrWhiteSpace($AdminToken)) {
 } else {
     ""
 }
+$resolvedIsAdmin = if ($existingConfig -and $existingConfig.isAdmin) { [bool]$existingConfig.isAdmin } else { -not [string]::IsNullOrWhiteSpace($resolvedAdmTok) }
 
-if ($Interactive -and [string]::IsNullOrWhiteSpace($resolvedAccTok)) {
+if ($Interactive) {
     Write-Host ""
-    Write-Host "=== Настройка Family Quota Guard ==="
-    Write-Host "Сервер по умолчанию: $resolvedUrl"
-    $inTok = Read-Host "Введите Account Token участника (fqg_usr_...)"
-    if (-not [string]::IsNullOrWhiteSpace($inTok)) {
-        $resolvedAccTok = $inTok.Trim()
+    Write-Host "=== Установка Family Quota Guard v4.0 ==="
+    Write-Host "Основной сервер : $resolvedUrl"
+    if ($resolvedBackupUrl -and $resolvedBackupUrl -ne $resolvedUrl) {
+        Write-Host "Резервный сервер: $resolvedBackupUrl"
     }
-    if ([string]::IsNullOrWhiteSpace($resolvedAdmTok)) {
-        $inAdm = Read-Host "Введите Admin Token (только для ПК администратора, Enter - пропустить)"
-        if (-not [string]::IsNullOrWhiteSpace($inAdm)) {
-            $resolvedAdmTok = $inAdm.Trim()
+    $inUrl = Read-Host "Сервер (Enter - оставить $resolvedUrl)"
+    if (-not [string]::IsNullOrWhiteSpace($inUrl)) {
+        $resolvedUrl = $inUrl.Trim().TrimEnd("/")
+    }
+    $loginPrompt = if ($resolvedLogin) { "Логин участника (Enter - оставить '$resolvedLogin')" } else { "Логин участника (admin / dellsin / ...)" }
+    $inLogin = Read-Host $loginPrompt
+    if (-not [string]::IsNullOrWhiteSpace($inLogin)) {
+        $resolvedLogin = $inLogin.Trim().ToLower()
+    }
+    if (-not [string]::IsNullOrWhiteSpace($resolvedLogin)) {
+        $pwHint = if ($resolvedAccTok) { "Пароль (Enter - оставить текущий вход)" } else { "Пароль" }
+        $secPw = Read-Host $pwHint -AsSecureString
+        $plainPw = ConvertFrom-SecureStringPlain $secPw
+        if (-not [string]::IsNullOrWhiteSpace($plainPw)) {
+            $resolvedPassword = $plainPw
         }
     }
+}
+
+# Login via POST /api/v1/auth/login with failover to backup server and automatic redirectServerUrl jump
+if (-not [string]::IsNullOrWhiteSpace($resolvedLogin) -and -not [string]::IsNullOrWhiteSpace($resolvedPassword)) {
+    $candidates = @($resolvedUrl)
+    if (-not [string]::IsNullOrWhiteSpace($resolvedBackupUrl) -and $resolvedBackupUrl -ne $resolvedUrl) {
+        $candidates += $resolvedBackupUrl
+    }
+    $loginBody = @{ login = $resolvedLogin; password = $resolvedPassword } | ConvertTo-Json -Compress
+    $loginHeaders = @{ "Content-Type" = "application/json"; "User-Agent" = "FamilyQuotaGuard/4.0" }
+    $loginResp = $null
+    $loginErr = ""
+
+    foreach ($candUrl in $candidates) {
+        try {
+            $r = Invoke-RestMethod -Uri "$candUrl/api/v1/auth/login" -Method Post -Headers $loginHeaders -Body $loginBody -TimeoutSec 12
+            if ($r -and ($r.sessionToken -or $r.accountToken)) {
+                $loginResp = $r
+                $resolvedUrl = $candUrl
+                break
+            }
+        } catch {
+            $loginErr = $_.Exception.Message
+            if ($_.Exception.Response) {
+                try {
+                    $statusCode = [int]$_.Exception.Response.StatusCode
+                    if ($statusCode -eq 401 -or $statusCode -eq 403) {
+                        throw "Неверный логин или пароль (HTTP $statusCode)."
+                    }
+                } catch {
+                    if ($_.Exception.Message -like "Неверный логин*") { throw }
+                }
+            }
+        }
+    }
+
+    if (-not $loginResp) {
+        throw "Не удалось войти на сервер ($($candidates -join ', ')): $loginErr"
+    }
+
+    $resolvedAccTok = if ($loginResp.sessionToken) { [string]$loginResp.sessionToken } else { [string]$loginResp.accountToken }
+    $resolvedIsAdmin = [bool]$loginResp.isAdmin
+    if ($loginResp.adminToken) {
+        $resolvedAdmTok = [string]$loginResp.adminToken
+    } elseif ($resolvedIsAdmin) {
+        $resolvedAdmTok = $resolvedAccTok
+    } else {
+        $resolvedAdmTok = ""
+    }
+    if ($loginResp.redirectServerUrl) {
+        $redir = ([string]$loginResp.redirectServerUrl).Trim().TrimEnd("/")
+        if ($redir -and $redir -ne $resolvedUrl) {
+            Write-Host "Сервер перенесён -> автоматический переход на $redir"
+            $resolvedUrl = $redir
+        }
+    }
+    if ($loginResp.backupServerUrl) {
+        $resolvedBackupUrl = ([string]$loginResp.backupServerUrl).Trim().TrimEnd("/")
+    }
+    Write-Host "Вход выполнен: $resolvedLogin (admin=$resolvedIsAdmin)"
 }
 
 $resolvedFallbacks = @()
-$fbSeen = @{}
-function Add-FallbackEntry([object]$Entry) {
-    if (-not $Entry) { return }
-    if ($Entry -is [string]) {
-        $u = $Entry.Trim().TrimEnd("/")
-        if ($u -and $u -ne $resolvedUrl -and -not $fbSeen.ContainsKey($u)) {
-            $fbSeen[$u] = $true
-            $script:resolvedFallbacks += [ordered]@{ serverUrl = $u }
-        }
-    } elseif ($Entry.serverUrl) {
-        $u = ([string]$Entry.serverUrl).Trim().TrimEnd("/")
-        if ($u -and $u -ne $resolvedUrl -and -not $fbSeen.ContainsKey($u)) {
-            $fbSeen[$u] = $true
-            $obj = [ordered]@{ serverUrl = $u }
-            if ($Entry.accountToken) { $obj["accountToken"] = [string]$Entry.accountToken }
-            if ($Entry.adminToken) { $obj["adminToken"] = [string]$Entry.adminToken }
-            $script:resolvedFallbacks += $obj
-        }
-    }
+if (-not [string]::IsNullOrWhiteSpace($resolvedBackupUrl) -and $resolvedBackupUrl -ne $resolvedUrl) {
+    $resolvedFallbacks += [ordered]@{ serverUrl = $resolvedBackupUrl }
 }
-if (-not [string]::IsNullOrWhiteSpace($FallbackServerUrl)) {
-    foreach ($part in ($FallbackServerUrl -split "[,;]")) {
-        Add-FallbackEntry $part
-    }
-}
-if ($existingConfig -and $existingConfig.fallbackServers) {
-    foreach ($fb in $existingConfig.fallbackServers) {
-        Add-FallbackEntry $fb
-    }
-}
-Add-FallbackEntry $DefaultFallbackUrl
 
 # Write/preserve client-config.json in BOTH PLUGIN_ROOT\data and PLUGIN_DATA
 $dataDir = Join-Path $targetDir "data"
 New-Item -ItemType Directory -Path $dataDir -Force | Out-Null
 $cfgOut = [ordered]@{
     serverUrl = $resolvedUrl
+    backupServerUrl = if ($resolvedBackupUrl -ne $resolvedUrl) { $resolvedBackupUrl } else { "" }
     fallbackServers = $resolvedFallbacks
+    login = $resolvedLogin
     accountToken = $resolvedAccTok
+    isAdmin = $resolvedIsAdmin
     offlineBehavior = if ($existingConfig -and $existingConfig.offlineBehavior) { [string]$existingConfig.offlineBehavior } else { $OfflineBehavior }
 }
 if (-not [string]::IsNullOrWhiteSpace($resolvedAdmTok)) {
@@ -179,14 +258,18 @@ $cfgJson = $cfgOut | ConvertTo-Json -Depth 5
 New-Item -ItemType Directory -Path $pluginDataDir -Force | Out-Null
 [System.IO.File]::WriteAllText($pluginDataCfgPath, $cfgJson + "`n", $utf8NoBom)
 
-Write-Host "Installed Family Quota Guard plugin to: $targetDir"
+Write-Host "Installed Family Quota Guard v4.0.0 to: $targetDir"
 Write-Host "Python executable: $pythonPath"
 Write-Host "Server URL: $($cfgOut.serverUrl)"
-if ($resolvedFallbacks.Count -gt 0) {
-    Write-Host "Fallback URL(s): $(($resolvedFallbacks | ForEach-Object { $_.serverUrl }) -join ', ')"
+if ($cfgOut.backupServerUrl) {
+    Write-Host "Backup URL: $($cfgOut.backupServerUrl)"
+}
+if (-not $resolvedAccTok) {
+    Write-Host "[!] Вход ещё не выполнен — откройте вкладку Family Quota Guard в Antigravity и введите логин и пароль."
 }
 
-$urlsToCheck = @($cfgOut.serverUrl) + @($resolvedFallbacks | ForEach-Object { $_.serverUrl })
+$urlsToCheck = @($cfgOut.serverUrl)
+if ($cfgOut.backupServerUrl) { $urlsToCheck += $cfgOut.backupServerUrl }
 foreach ($chkUrl in $urlsToCheck) {
     try {
         $uri = [System.Uri]$chkUrl
@@ -197,7 +280,6 @@ foreach ($chkUrl in $urlsToCheck) {
     } catch {
         Write-Host ""
         Write-Host "[!] ВНИМАНИЕ: не удалось разрешить DNS для $chkUrl"
-        Write-Host "    Если сервер не открывается, поставьте DNS 1.1.1.1 / 8.8.8.8 в настройках сети/VPN"
-        Write-Host "    или добавьте в C:\Windows\System32\drivers\etc\hosts: 104.21.33.245 $($uri.Host)"
+        Write-Host "    Если сервер не открывается, поставьте DNS 1.1.1.1 / 8.8.8.8 в настройках сети/VPN."
     }
 }

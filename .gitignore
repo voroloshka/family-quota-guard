@@ -1,6 +1,6 @@
 # Dependencies & builds
 node_modules/
-dist/
+/dist/
 build/
 .wrangler/
 
@@ -30,3 +30,7 @@ Thumbs.db
 cloudflare-credentials*.json
 wrangler.server3.toml
 .tmp_secret*
+
+# Graphify local caches & intermediate sidecars
+graphify-out/.graphify_*
+graphify-out/cache/

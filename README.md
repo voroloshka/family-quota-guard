@@ -1,38 +1,56 @@
-# Family Quota Guard v3.0
+# Family Quota Guard v4.0
 
-Клиент-серверный сервис и плагин для **Google Antigravity**, контролирующий лимиты использования моделей **Gemini** и **Claude / GPT** на аккаунтах семейной группы **Google AI Ultra (5x)** (а также 20x / Pro / Custom).
+Клиент-серверный сервис и плагин для **Google Antigravity**, контролирующий лимиты подписки **Google AI Ultra (5x)** (а также 20x / Pro / Custom) между аккаунтами семейной группы для моделей **Gemini** и **Claude / GPT**.
 
-## Архитектура v3.0
-- **100% авторитетный учёт 5ч и 7д квот напрямую от Google:** сервер и плагин получают точные остатки и время сброса по всем 4 окнам (`Gemini 5ч`, `Gemini 7д`, `Claude / GPT 5ч`, `Claude / GPT 7д`) из Antigravity Language Server (`GetUserStatus`) и автономного CLI `agy -p "/usage" --output-format json` (работает даже без `ls-endpoint.json`).
-- **Локальная предпроверка стоимости задачи (`estimate_task_cost`):** перед запуском запросов и тяжёлых субагентов хуки `PreInvocation` / `PreToolUse` и карточка UI локально оценивают ожидаемый расход токенов и `%` квоты (по хвосту `transcript.jsonl`, сложности промпта и модели).
-- **Мульти-устройства без ограничений:** один `Account Token` (`fqg_usr_...`) объединяет неограниченное число ПК одного участника (`account_devices`), расход суммируется в единый профиль, а в админке доступна пауза по каждому устройству.
-- **Гибкое управление для администратора:** изменение % квоты, режимы (`hard_block` / `heavy_only_block` / `warn_only`), пороги предупреждений (`80%` / `95%`), блокировка тяжёлых субагентов, сброс счётчиков и пауза аккаунтов/устройств.
-- **Два интерфейса управления:**
-  1. Встроенный **MCP App UI** прямо в Antigravity (вкладки «Мой лимит», «Админ-панель», «Подключение»).
-  2. Отдельная **Web Admin UI** на сервере, доступная из браузера и с телефона.
+## Что нового в v4.0
+1. **100% прямой учёт квот от Google (без локального подсчёта токенов и без мигающих CMD):** плагин считывает живые остатки и время сброса по всем 4 окнам напрямую из работающего Antigravity Language Server (`RetrieveUserQuotaSummary` + `GetUserStatus`) через тихое автообнаружение. Вызов `agy.cmd` и локальное угадывание токенов полностью удалены.
+2. **Минимум запросов к серверу и защита от отвалов D1:** `PreInvocation` и `PreToolUse` работают **100% локально** (0 HTTP-запросов). Синхронизация отправляется только после ответа модели (`PostInvocation`) и на `Stop` (с 5-секундной дедупликацией). В Cloudflare Worker добавлен компактный `quota_ledger` (4 строки на участника) и 60-секундный кэш изолята (`0` чтений D1 на `/healthz`, `/api/v1/health` и тёплых чтениях).
+3. **Простой вход по логину и паролю:** для администратора и участников семьи больше не нужно копировать `fqg_adm_...` / `fqg_usr_...` токены. Один логин и пароль работают в Web Admin UI, во вкладке Family Quota Guard в Antigravity и в установщике.
+4. **Основной сервер + 1 резервный + перескок на выделенную VM в 1 команду:** Cloudflare Workers используется как основа (`primary` + `1 backup` с асинхронной зеркальной репликацией). При необходимости весь кластер переносится на Linux VM через `state-bundle` (`server/install-linux.sh --import-from ... --set-redirect`), а все клиенты автоматически переключаются на новый URL через `redirectServerUrl`.
+5. **Актуальная дистрибуция на GitHub (с зеркалом на Google Диск):** готовый установщик и архивы публикуются в **GitHub Releases** — товарищи скачивают плагин напрямую по публичной ссылке без доступов к Google Диску.
 
-## Быстрый старт (облако Cloudflare Workers + D1, 24/7)
-Рекомендуемый режим: сервер работает 24/7 на **Cloudflare Workers + D1 (SQLite)** с постоянным HTTPS (`*.workers.dev`).
+## Скачать и установить плагин (Windows)
+1. Скачайте последний релиз (публичный, без логина на GitHub):
+   - **[install-family-quota-guard.bat](https://github.com/voroloshka/family-quota-guard/releases/latest/download/install-family-quota-guard.bat)** (сам скачает свежий `family-quota-guard.zip` и запустит установку)
+   - Архив плагина: [family-quota-guard.zip](https://github.com/voroloshka/family-quota-guard/releases/latest/download/family-quota-guard.zip)
+2. Запустите `install-family-quota-guard.bat` двойным щелчком.
+3. Введите **логин и пароль**, выданные администратором (адрес сервера `https://family-quota-guard.b14meequotares.workers.dev` и резервный `https://family-quota-guard.b14meequota.workers.dev` уже заданы по умолчанию).
 
-1. Деплой сервера:
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File .\cloudflare\deploy-cloudflare.ps1
-   ```
-2. Быстрая 1-клик установка плагина на Windows:
-   - Положите `family-quota-guard.zip` и нужный `.bat` (`install-admin-pc.bat`, `install-dellsin-pc.bat` или `install-easy.bat`) в одну папку и запустите двойным щелчком.
-   - Либо через PowerShell:
-     ```powershell
-     powershell -ExecutionPolicy Bypass -File .\plugin\install-windows.ps1 -ServerUrl "https://<your-worker>.workers.dev" -AccountToken "<accountToken>"
-     ```
+Или одной командой PowerShell (из распакованной папки):
+```powershell
+powershell -ExecutionPolicy Bypass -File .\plugin\install-windows.ps1 -Login "<ваш_логин>" -Interactive
+```
 
-## Быстрый старт (локально / LAN / Docker)
-1. Запустите локальный сервер:
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File .\server\start-server.ps1
-   ```
-   При первом запуске создаётся `server\data\admin-bootstrap.json` с `adminToken` и `adminAccountToken`.
-2. Или поднимите в Docker:
-   ```bash
-   cd server
-   docker compose up -d --build
-   ```
+## Серверная часть
+
+### 1. Cloudflare Workers + D1 (основной + 1 резервный)
+```powershell
+powershell -ExecutionPolicy Bypass -File .\cloudflare\deploy-cloudflare.ps1 -BackupServerUrl "https://family-quota-guard.b14meequota.workers.dev"
+```
+На Linux/macOS:
+```bash
+bash cloudflare/deploy-cloudflare.sh --backup-url "https://family-quota-guard.b14meequota.workers.dev"
+```
+При первом запуске (или обновлении v3 → v4) задайте логин и пароль администратора в мастере или передайте `-AdminLogin` / `-AdminPassword`.
+
+### 2. Быстрый перескок на выделенную Linux VM (1 команда)
+```bash
+sudo bash server/install-linux.sh --port 8787 \
+  --import-from "https://family-quota-guard.b14meequotares.workers.dev" \
+  --source-login admin --source-password "<ПАРОЛЬ_АДМИНА>" \
+  --public-url "https://quota.example.com" --set-redirect
+```
+Скрипт переносит все аккаунты, пароли (PBKDF2 100k — 100% совместимость с Cloudflare WebCrypto), устройства, лимиты и `quota_ledger`, запускает `systemd`-сервис и включает автопереадресацию клиентов (`redirectServerUrl`).
+
+### 3. Docker (альтернатива)
+```bash
+cd server
+docker compose up -d --build
+```
+
+## Сборка релиза и тесты
+```bash
+python3 scripts/build_release.py
+python3 -m unittest discover -s tests -v
+python3 -m unittest cloudflare/test/e2e_worker_test.py -v
+```

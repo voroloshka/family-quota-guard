@@ -11,8 +11,10 @@ services:
       - QUOTA_HOST=0.0.0.0
       - QUOTA_PORT=8787
       - QUOTA_DATA_DIR=/data
-      # Optional: set fixed admin token / PIN on first boot
+      # Optional: set initial admin login & password on first boot (or set them in the Web UI)
+      # - QUOTA_ADMIN_LOGIN=admin
+      # - QUOTA_ADMIN_PASSWORD=your_strong_password
+      # Optional: fixed cluster / API admin secret for state-bundle mirroring & migration
       # - QUOTA_ADMIN_TOKEN=fqg_adm_your_secret_token
-      # - QUOTA_ADMIN_PIN=1234
     volumes:
       - ./data:/data

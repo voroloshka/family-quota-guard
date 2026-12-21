@@ -8,8 +8,11 @@ CREATE TABLE IF NOT EXISTS settings (
 
 CREATE TABLE IF NOT EXISTS accounts (
     id TEXT PRIMARY KEY,
+    login TEXT NOT NULL DEFAULT '',
     display_name TEXT NOT NULL,
     email TEXT NOT NULL DEFAULT '',
+    password_salt TEXT NOT NULL DEFAULT '',
+    password_hash TEXT NOT NULL DEFAULT '',
     token_hash TEXT UNIQUE NOT NULL,
     token_preview TEXT NOT NULL,
     is_admin INTEGER NOT NULL DEFAULT 0,
@@ -42,6 +45,7 @@ CREATE TABLE IF NOT EXISTS account_devices (
     platform TEXT NOT NULL DEFAULT '',
     plugin_version TEXT NOT NULL DEFAULT '',
     enabled INTEGER NOT NULL DEFAULT 1,
+    usage_json TEXT NOT NULL DEFAULT '{}',
     first_seen_at TEXT NOT NULL,
     last_seen_at TEXT NOT NULL,
     last_model TEXT NOT NULL DEFAULT '',
@@ -50,6 +54,17 @@ CREATE TABLE IF NOT EXISTS account_devices (
 
 CREATE INDEX IF NOT EXISTS idx_devices_account ON account_devices(account_id, last_seen_at DESC);
 
+CREATE TABLE IF NOT EXISTS quota_ledger (
+    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    bucket TEXT NOT NULL,
+    window_key TEXT NOT NULL,
+    spent_plan_pct REAL NOT NULL DEFAULT 0.0,
+    cycle_reset_iso TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (account_id, bucket, window_key)
+);
+
+-- Legacy table kept only so older migrations succeed; v4.0 never scans it.
 CREATE TABLE IF NOT EXISTS usage_events (
     event_id TEXT PRIMARY KEY,
     account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
@@ -66,9 +81,7 @@ CREATE TABLE IF NOT EXISTS usage_events (
     quota_units REAL NOT NULL DEFAULT 0.0
 );
 
-CREATE INDEX IF NOT EXISTS idx_usage_acc_bucket_ts ON usage_events(account_id, bucket, ts);
-CREATE INDEX IF NOT EXISTS idx_usage_acc_dev_bucket_ts ON usage_events(account_id, device_id, bucket, ts);
-CREATE INDEX IF NOT EXISTS idx_usage_bucket_ts ON usage_events(bucket, ts);
+CREATE INDEX IF NOT EXISTS idx_usage_ts ON usage_events(ts);
 
 CREATE TABLE IF NOT EXISTS audit_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

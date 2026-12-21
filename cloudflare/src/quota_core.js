@@ -1,26 +1,7 @@
 /**
- * Exact JS port of shared/quota_core.py for Cloudflare Workers.
+ * Exact JS port of shared/quota_core.py (v4.0) for Cloudflare Workers.
+ * All quota percentages come directly from Google Antigravity Language Server.
  */
-
-export const MODEL_WEIGHTS = [
-  ["carbon", [2.67, 0.133, 13.33], "Gemini 4 Carbon"],
-  ["argon", [2.67, 0.133, 13.33], "Gemini 4 Argon"],
-  ["neon", [2.0, 0.1, 10.0], "Gemini 4 Neon"],
-  ["hydrogen", [1.0, 0.05, 5.0], "Gemini 4 Hydrogen"],
-  ["opus", [2.67, 0.133, 13.33], "Claude Opus"],
-  ["sonnet", [1.33, 0.067, 6.67], "Claude Sonnet"],
-  ["haiku", [0.4, 0.04, 2.0], "Claude Haiku"],
-  ["gpt-5", [2.0, 0.1, 10.0], "GPT-5"],
-  ["gpt-4.1", [1.33, 0.067, 6.67], "GPT-4.1"],
-  ["gpt-4o", [1.33, 0.067, 6.67], "GPT-4o"],
-  ["o3", [2.0, 0.1, 10.0], "OpenAI o3"],
-  ["o4", [1.33, 0.067, 6.67], "OpenAI o4"],
-  ["o1", [2.67, 0.133, 13.33], "OpenAI o1"],
-  ["flash-lite", [0.2, 0.02, 1.67], "Gemini Flash-Lite"],
-  ["flash_lite", [0.2, 0.02, 1.67], "Gemini Flash-Lite"],
-  ["flash", [0.5, 0.05, 2.5], "Gemini Flash"],
-  ["pro", [2.0, 0.1, 10.0], "Gemini Pro"],
-];
 
 export const CLAUDE_GPT_KEYWORDS = [
   "claude",
@@ -33,6 +14,7 @@ export const CLAUDE_GPT_KEYWORDS = [
   "o4",
   "openai",
   "anthropic",
+  "3p",
 ];
 
 export const LIGHT_MODEL_KEYWORDS = ["flash", "hydrogen", "haiku"];
@@ -54,28 +36,34 @@ export const HEAVY_MODEL_KEYWORDS = [
 ];
 
 export const SUBSCRIPTION_PRESETS = {
-  ultra_5x: { label: "Google AI Ultra (5x)", limit5h: 96.0, limit7d: 320.0 },
-  ultra_20x: { label: "Google AI Ultra (20x)", limit5h: 384.0, limit7d: 1280.0 },
-  pro: { label: "Google AI Pro", limit5h: 19.2, limit7d: 64.0 },
-  custom: { label: "Custom", limit5h: 96.0, limit7d: 320.0 },
+  ultra_5x: { label: "Google AI Ultra (5x)" },
+  ultra_20x: { label: "Google AI Ultra (20x)" },
+  pro: { label: "Google AI Pro" },
+  custom: { label: "Custom" },
 };
 
 export const ENFORCEMENT_MODES = ["hard_block", "heavy_only_block", "warn_only"];
 
 export const WINDOW_5H_SEC = 5 * 3600;
 export const WINDOW_7D_SEC = 7 * 86400;
+export const BUCKETS = ["gemini", "claudeGpt"];
+export const WINDOWS = ["5h", "7d"];
+
+function r1(v) {
+  return Math.round(v * 10) / 10;
+}
+
+function r2(v) {
+  return Math.round(v * 100) / 100;
+}
+
+function r4(v) {
+  return Math.round(v * 10000) / 10000;
+}
 
 export function classifyBucket(rawModel) {
   const low = String(rawModel || "").toLowerCase();
   return CLAUDE_GPT_KEYWORDS.some((kw) => low.includes(kw)) ? "claudeGpt" : "gemini";
-}
-
-export function classifyModel(rawModel) {
-  const low = String(rawModel || "").toLowerCase();
-  for (const [needle, weights, label] of MODEL_WEIGHTS) {
-    if (low.includes(needle)) return [label, weights];
-  }
-  return [rawModel || "Unknown", [1.0, 0.05, 5.0]];
 }
 
 export function isHeavyModel(rawModel) {
@@ -88,13 +76,29 @@ export function isHeavyModel(rawModel) {
 
 export function parseIsoTs(tsStr) {
   if (!tsStr) return 0.0;
-  const ms = Date.parse(String(tsStr).trim());
+  const s = String(tsStr).trim();
+  if (!s) return 0.0;
+  const ms = Date.parse(s);
   return Number.isFinite(ms) ? ms / 1000.0 : 0.0;
 }
 
 export function utcIso(tsSec = null) {
-  const ms = tsSec === null ? Date.now() : tsSec * 1000;
+  const ms = tsSec === null ? Date.now() : Number(tsSec) * 1000;
   return new Date(ms).toISOString();
+}
+
+export function cleanResetIso(resetIso) {
+  const s = String(resetIso || "").trim();
+  if (!s || s.startsWith("1970-")) return "";
+  return s;
+}
+
+export function isCycleExpired(resetIso, nowTs = null) {
+  const s = cleanResetIso(resetIso);
+  if (!s) return false;
+  const curNow = nowTs === null ? Date.now() / 1000.0 : Number(nowTs);
+  const ts = parseIsoTs(s);
+  return ts > 0.0 && ts <= curNow;
 }
 
 export function formatDurationRu(seconds) {
@@ -111,54 +115,13 @@ export function formatDurationRu(seconds) {
   return parts.join(" ");
 }
 
-export function computeCycleBounds(eventsTs, anchorIso, durationSec, nowSec = null, endIso = null) {
-  const curNow = nowSec === null ? Date.now() / 1000.0 : nowSec;
-  const sortedTs = eventsTs.filter((t) => t <= curNow).sort((a, b) => a - b);
-
-  const endTs = endIso ? parseIsoTs(endIso) : 0.0;
-  if (endTs > curNow) {
-    const cycleStart = endTs - durationSec;
-    const resetInSec = Math.max(0, Math.floor(endTs - curNow));
-    return [cycleStart, resetInSec, true];
-  }
-
-  if (endTs > 0 && endTs <= curNow) {
-    const cutoff = Math.max(endTs, curNow - durationSec);
-    const activeTs = sortedTs.filter((t) => t >= cutoff && t <= curNow);
-    if (activeTs.length > 0) {
-      const cycleStart = activeTs[0];
-      const resetInSec = Math.max(0, Math.floor(cycleStart + durationSec - curNow));
-      return [cycleStart, resetInSec, true];
-    }
-    return [null, 0, false];
-  }
-
-  const anchorTs = anchorIso ? parseIsoTs(anchorIso) : 0.0;
-  if (anchorTs > 0 && curNow < anchorTs + durationSec) {
-    const resetInSec = Math.max(0, Math.floor(anchorTs + durationSec - curNow));
-    return [anchorTs, resetInSec, true];
-  }
-
-  let cutoff = curNow - durationSec;
-  if (anchorTs > 0 && anchorTs + durationSec > cutoff) {
-    cutoff = Math.max(cutoff, anchorTs + durationSec);
-  }
-  const activeTs = sortedTs.filter((t) => t >= cutoff && t <= curNow);
-  if (activeTs.length > 0) {
-    const cycleStart = activeTs[0];
-    const resetInSec = Math.max(0, Math.floor(cycleStart + durationSec - curNow));
-    return [cycleStart, resetInSec, true];
-  }
-  return [null, 0, false];
-}
-
 export function parseDurationToSec(text) {
   if (!text) return null;
   let total = 0;
   let matched = false;
   const re = /(\d+)\s*(d|д|h|ч|m|м|s|с)(?![a-zа-яё0-9_])/gi;
   let m;
-  while ((m = re.exec(text.toLowerCase())) !== null) {
+  while ((m = re.exec(String(text).toLowerCase())) !== null) {
     const n = parseInt(m[1], 10);
     const u = m[2];
     matched = true;
@@ -182,26 +145,28 @@ export function parseUsageText(text) {
   for (const rawLineIn of String(text).split(/\r?\n/)) {
     const rawLine = rawLineIn.trim();
     if (!rawLine) continue;
-    const segments = (rawLine.includes(",") || rawLine.includes(";"))
-      ? rawLine.split(/[,;]/).map((s) => s.trim()).filter(Boolean)
-      : [rawLine];
+    const segments =
+      rawLine.includes(",") || rawLine.includes(";")
+        ? rawLine
+            .split(/[,;]/)
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : [rawLine];
 
     for (const line of segments) {
       const low = line.toLowerCase();
-
-      if (["claude", "gpt", "anthropic", "openai"].some((k) => low.includes(k))) {
+      if (["claude", "gpt", "anthropic", "openai", "3p"].some((k) => low.includes(k))) {
         currentBucket = "claudeGpt";
       } else if (low.includes("gemini")) {
         currentBucket = "gemini";
       }
-
       const bucket = currentBucket || "gemini";
       const pctMatch = line.match(/(\d+(?:[.,]\d+)?)\s*%/);
       if (!pctMatch) continue;
 
       const pctVal = parseFloat(pctMatch[1].replace(",", "."));
       const isUsed = ["used", "использ", "израсход"].some((k) => low.includes(k));
-      const remPct = Math.round(Math.max(0.0, Math.min(100.0, isUsed ? 100.0 - pctVal : pctVal)) * 10) / 10;
+      const remPct = r2(Math.max(0.0, Math.min(100.0, isUsed ? 100.0 - pctVal : pctVal)));
 
       const is7d = ["7d", "7д", "week", "недел"].some((k) => low.includes(k));
       const is5h = ["5h", "5ч", "session", "сесс"].some((k) => low.includes(k));
@@ -227,261 +192,62 @@ export function parseUsageText(text) {
   return result;
 }
 
-export function applySmartCalibration(
-  bSub,
-  windowKey,
-  familyUsedUnits,
-  cycleStartIso,
-  remainingPct,
-  nowTs = null,
-  source = "manual",
-  forceAbsolute = false,
-  resetIso = null
-) {
-  const curNow = nowTs === null ? Date.now() / 1000.0 : Number(nowTs);
-  const wSuf = windowKey === "5h" ? "5h" : "7d";
-  const limitKey = `limit${wSuf}`;
-  const remKey = `lastRealRemaining${wSuf}`;
-  const obsKey = `lastObs${wSuf}`;
-  const samplesKey = `samples${wSuf}`;
-  const confKey = `confidence${wSuf}`;
-  const offsetKey = `baselineOffset${wSuf}`;
-  const offsetCycleKey = `baselineCycle${wSuf}Start`;
-
-  const r2 = (v) => Math.round(v * 100) / 100;
-  const r3 = (v) => Math.round(v * 1000) / 1000;
-  const r4 = (v) => Math.round(v * 10000) / 10000;
-
-  const rem = Math.max(0.0, Math.min(100.0, Number(remainingPct)));
-  const realUsedPct = Math.max(0.0, 100.0 - rem);
-  bSub[remKey] = r2(rem);
-
-  const curLimit = Number(bSub[limitKey] || (wSuf === "5h" ? 96.0 : 320.0));
-  let samples = Array.isArray(bSub[samplesKey]) ? [...bSub[samplesKey]] : [];
-  const prevObs = bSub[obsKey] && typeof bSub[obsKey] === "object" ? bSub[obsKey] : null;
-
-  let method = "baseline_only";
-  let impliedLimit = null;
-  let updatedCapacity = false;
-
-  let sameCycle = false;
-  if (prevObs !== null && curNow > Number(prevObs.ts || 0)) {
-    if (resetIso && prevObs.resetIso) {
-      sameCycle = prevObs.resetIso === resetIso;
-    } else if (cycleStartIso && prevObs.cycleStart) {
-      sameCycle = prevObs.cycleStart === cycleStartIso;
-    }
-  }
-
-  if (sameCycle && prevObs !== null) {
-    const deltaUnits = Number(familyUsedUnits) - Number(prevObs.familyUsedUnits || 0);
-    const deltaPct = Number(prevObs.remainingPct || 0) - rem;
-    if (source === "ls_auto") {
-      if (deltaUnits >= 0.25 && deltaPct >= 0.5) {
-        const [ppuMin, ppuMax] = wSuf === "5h" ? [0.15, 6.0] : [0.04, 2.0];
-        const rawPpu = Math.max(ppuMin, Math.min(ppuMax, deltaPct / deltaUnits));
-        const ppuKey = `pctPerUnit${wSuf}`;
-        const prevPpu = Number(bSub[ppuKey] || 0);
-        bSub[ppuKey] = r4(prevPpu > 0 ? 0.7 * prevPpu + 0.3 * rawPpu : rawPpu);
-        method = "ls_rate";
-      }
-    } else {
-      const minDeltaUnits = 0.15;
-      const minDeltaPct = 2.5;
-      const minImpl = wSuf === "5h" ? 10.0 : 30.0;
-      const maxImpl = wSuf === "5h" ? 2000.0 : 8000.0;
-      if (deltaUnits >= minDeltaUnits && deltaPct >= minDeltaPct) {
-        const implied = deltaUnits / (deltaPct / 100.0);
-        if (implied >= minImpl && implied <= maxImpl) {
-          const weight = Math.min(3.0, Math.pow(deltaPct / 10.0, 1.5));
-          samples.push({
-            ts: curNow,
-            impliedLimit: r3(implied),
-            weight: r4(weight),
-            source: "delta",
-            deltaPct: r2(deltaPct),
-          });
-          method = "delta";
-          impliedLimit = r3(implied);
-        }
-      }
-    }
-  }
-
-  if (method === "baseline_only" && source !== "ls_auto") {
-    const activeOffset = bSub[offsetCycleKey] === cycleStartIso ? Number(bSub[offsetKey] || 0) : 0.0;
-    if (source === "auto_exhausted" && rem <= 1.0 && familyUsedUnits >= 0.65 * curLimit && activeOffset === 0.0) {
-      const implied = Number(familyUsedUnits) / Math.max(0.01, realUsedPct / 100.0);
-      if (implied >= 0.4 * curLimit && implied <= 3.0 * curLimit) {
-        samples.push({
-          ts: curNow,
-          impliedLimit: r3(implied),
-          weight: 1.5,
-          source: "auto_exhausted",
-          deltaPct: r2(realUsedPct),
-        });
-        method = "auto_exhausted";
-        impliedLimit = r3(implied);
-      }
-    } else if ((forceAbsolute || samples.length === 0) && familyUsedUnits >= 5.0 && realUsedPct >= 10.0) {
-      const implied = Number(familyUsedUnits) / (realUsedPct / 100.0);
-      if (implied >= 10.0) {
-        samples.push({
-          ts: curNow,
-          impliedLimit: r3(implied),
-          weight: 0.25,
-          source: "absolute",
-          deltaPct: r2(realUsedPct),
-        });
-        method = "absolute";
-        impliedLimit = r3(implied);
-      }
-    }
-  }
-
-  samples = samples.slice(-25);
-  let newLimit = curLimit;
-  let confidence = parseInt(bSub[confKey] || 0, 10);
-
-  if (samples.length > 0) {
-    let totalW = 0.0;
-    let weightedSum = 0.0;
-    for (const s of samples) {
-      const ageDays = Math.max(0.0, (curNow - Number(s.ts || curNow)) / 86400.0);
-      const decay = Math.pow(0.5, ageDays / 30.0);
-      const w = Number(s.weight || 0) * decay;
-      if (w > 0) {
-        totalW += w;
-        weightedSum += Number(s.impliedLimit || curLimit) * w;
-      }
-    }
-    if (totalW > 0) {
-      const allLsDelta = samples.every((s) => s.source === "ls_delta");
-      if (allLsDelta && totalW < 0.35) {
-        const defaultLimit = wSuf === "5h" ? 96.0 : 320.0;
-        const priorW = 0.25;
-        newLimit = Math.max(1.0, r3((defaultLimit * priorW + weightedSum) / (priorW + totalW)));
-      } else {
-        newLimit = Math.max(1.0, r3(weightedSum / totalW));
-      }
-      bSub[limitKey] = newLimit;
-      updatedCapacity = method !== "baseline_only";
-      confidence = Math.min(99, Math.round(100.0 * (1.0 - Math.exp(-totalW * 2.2))));
-    }
-  }
-
-  bSub[samplesKey] = samples;
-  bSub[confKey] = confidence;
-
-  const targetUnits = newLimit * (realUsedPct / 100.0);
-  const offset = r3(targetUnits - Number(familyUsedUnits));
-  bSub[offsetKey] = offset;
-  bSub[offsetCycleKey] = cycleStartIso;
-
-  const shouldUpdateObs =
-    prevObs === null ||
-    !sameCycle ||
-    method !== "baseline_only" ||
-    rem < Number(prevObs.remainingPct || 0) - 0.01;
-  if (shouldUpdateObs) {
-    bSub[obsKey] = {
-      ts: curNow,
-      cycleStart: cycleStartIso,
-      resetIso,
-      familyUsedUnits: r3(Number(familyUsedUnits)),
-      remainingPct: r4(rem),
-    };
-  }
-
-  return {
-    window: wSuf,
-    updatedCapacity,
-    method,
-    impliedLimit,
-    newLimit,
-    baselineOffset: offset,
-    confidence,
-    sampleCount: samples.length,
-  };
-}
-
-function extractLsWindows(bInfo, curNow) {
+export function extractLsWindows(bInfo, curNow) {
+  if (!bInfo || typeof bInfo !== "object") return [];
   if ((bInfo["5h"] && typeof bInfo["5h"] === "object") || (bInfo["7d"] && typeof bInfo["7d"] === "object")) {
-    const out = [];
-    for (const wk of ["5h", "7d"]) {
-      if (bInfo[wk] && typeof bInfo[wk] === "object") out.push([wk, bInfo[wk]]);
-    }
-    return out;
+    return WINDOWS.filter((wk) => bInfo[wk] && typeof bInfo[wk] === "object").map((wk) => [wk, bInfo[wk]]);
   }
-  const resetIso = String(bInfo.resetTime || "").trim();
+  if (!("remainingFraction" in bInfo) && !("remaining_fraction" in bInfo)) return [];
+  const resetIso = cleanResetIso(bInfo.resetTime ?? bInfo.reset_time);
   const resetTs = resetIso ? parseIsoTs(resetIso) : 0.0;
   if (resetTs > curNow) {
     const wk = resetTs - curNow <= WINDOW_5H_SEC + 300 ? "5h" : "7d";
     return [[wk, bInfo]];
   }
-  if (!resetIso || resetIso.startsWith("1970-") || resetTs <= 0.0) {
+  if (!resetIso) {
     return [["5h", bInfo]];
   }
   return [];
 }
 
-export function previewSubWithLsBounds(sub, lsSnapshot, nowTs = null) {
-  const cloned = { ...(sub || {}) };
-  for (const bkey of ["gemini", "claudeGpt"]) {
-    cloned[bkey] = { ...(cloned[bkey] || {}) };
-  }
-  if (!lsSnapshot || typeof lsSnapshot !== "object") return cloned;
-  const bucketsIn = lsSnapshot.buckets;
-  if (!bucketsIn || typeof bucketsIn !== "object") return cloned;
-  const curNow = nowTs === null ? Date.now() / 1000.0 : Number(nowTs);
-  for (const bkey of ["gemini", "claudeGpt"]) {
-    const bInfo = bucketsIn[bkey];
-    if (!bInfo || typeof bInfo !== "object") continue;
-    const bSub = cloned[bkey];
-    for (const [winKey, wInfo] of extractLsWindows(bInfo, curNow)) {
-      const resetIso = String(wInfo.resetTime || "").trim();
-      const resetTs = resetIso ? parseIsoTs(resetIso) : 0.0;
-      if (resetTs > curNow) {
-        if (winKey === "5h") {
-          bSub.session5hEnd = resetIso;
-          bSub.session5hStart = utcIso(resetTs - WINDOW_5H_SEC);
-        } else {
-          bSub.weekly7dEnd = resetIso;
-          bSub.weekly7dStart = utcIso(resetTs - WINDOW_7D_SEC);
-        }
-      }
-    }
-  }
-  return cloned;
-}
-
-export function applyLsSnapshotToSub(sub, lsSnapshot, isAdminAccount, poolTracked, nowTs = null) {
+export function computeGoogleSyncDeltas(
+  sub,
+  lsSnapshot,
+  accountId,
+  isAdmin,
+  clientDeltas = null,
+  clientPreTs = 0.0,
+  isTurnSync = false,
+  activeBucket = "",
+  nowTs = null
+) {
   if (!lsSnapshot || typeof lsSnapshot !== "object") {
-    return { applied: false, reason: "empty" };
+    return { applied: false, ignored: "empty", resetWindows: [], deltas: [] };
   }
   const bucketsIn = lsSnapshot.buckets;
   if (!bucketsIn || typeof bucketsIn !== "object" || Object.keys(bucketsIn).length === 0) {
-    return { applied: false, reason: "no_buckets" };
+    return { applied: false, ignored: "no_buckets", resetWindows: [], deltas: [] };
   }
 
   const curNow = nowTs === null ? Date.now() / 1000.0 : Number(nowTs);
   const googleEmail = String(lsSnapshot.googleEmail || "").trim().toLowerCase();
   let primaryEmail = String(sub.primaryGoogleEmail || "").trim().toLowerCase();
 
-  if (!googleEmail && !isAdminAccount && primaryEmail) {
+  if (!googleEmail && !isAdmin && primaryEmail) {
     const knownResets = new Set();
-    for (const bk of ["gemini", "claudeGpt"]) {
+    for (const bk of BUCKETS) {
       const bs = sub[bk] && typeof sub[bk] === "object" ? sub[bk] : {};
       for (const rk of ["live5hResetIso", "live7dResetIso"]) {
-        if (bs[rk]) knownResets.add(String(bs[rk]));
+        const val = cleanResetIso(bs[rk]);
+        if (val) knownResets.add(val);
       }
     }
     let matchedReset = false;
-    for (const bk of ["gemini", "claudeGpt"]) {
+    for (const bk of BUCKETS) {
       const bi = bucketsIn[bk];
       if (bi && typeof bi === "object") {
         for (const [, wi] of extractLsWindows(bi, curNow)) {
-          const rt = String(wi.resetTime || "").trim();
+          const rt = cleanResetIso(wi.resetTime ?? wi.reset_time);
           if (rt && knownResets.has(rt)) {
             matchedReset = true;
             break;
@@ -490,113 +256,153 @@ export function applyLsSnapshotToSub(sub, lsSnapshot, isAdminAccount, poolTracke
       }
       if (matchedReset) break;
     }
-    if (!matchedReset) {
-      return { applied: false, ignored: "missing_email_non_admin" };
+    if (knownResets.size > 0 && !matchedReset) {
+      return { applied: false, ignored: "missing_email_non_admin", resetWindows: [], deltas: [] };
     }
   }
 
   if (googleEmail) {
-    if (isAdminAccount || !primaryEmail) {
+    if (isAdmin || !primaryEmail) {
       sub.primaryGoogleEmail = googleEmail;
       primaryEmail = googleEmail;
     } else if (primaryEmail !== googleEmail) {
-      return { applied: false, ignored: "non_primary_email", googleEmail };
+      return { applied: false, ignored: "non_primary_email", resetWindows: [], deltas: [] };
     }
   }
 
-  const results = [];
-  for (const bkey of ["gemini", "claudeGpt"]) {
+  const resetWindows = [];
+  const deltasOut = [];
+  let appliedAny = false;
+
+  for (const bkey of BUCKETS) {
     const bInfo = bucketsIn[bkey];
     if (!bInfo || typeof bInfo !== "object") continue;
-    if (!sub[bkey] || typeof sub[bkey] !== "object") sub[bkey] = {};
+    sub[bkey] = sub[bkey] && typeof sub[bkey] === "object" ? sub[bkey] : {};
     const bSub = sub[bkey];
-    const tracked = (poolTracked && poolTracked[bkey]) || {};
+    const cBDeltas = clientDeltas && typeof clientDeltas === "object" ? clientDeltas[bkey] : null;
 
     for (const [winKey, wInfo] of extractLsWindows(bInfo, curNow)) {
-      const rawFrac = wInfo.remainingFraction !== undefined && wInfo.remainingFraction !== null
-        ? Number(wInfo.remainingFraction)
-        : 1.0;
-      const remFrac = Math.max(0.0, Math.min(1.0, rawFrac));
-      const remPct = Math.round(remFrac * 1000000) / 10000;
-      const resetIso = String(wInfo.resetTime || "").trim();
-      const resetTs = resetIso ? parseIsoTs(resetIso) : 0.0;
+      let rawRf = wInfo.remainingFraction;
+      if (rawRf === undefined || rawRf === null) rawRf = wInfo.remaining_fraction;
+      const rstNew = cleanResetIso(wInfo.resetTime ?? wInfo.reset_time);
+      let remFrac;
+      if (rawRf === undefined || rawRf === null) {
+        remFrac = rstNew && parseIsoTs(rstNew) > curNow ? 0.0 : 1.0;
+      } else {
+        const parsed = Number(rawRf);
+        if (!Number.isFinite(parsed)) continue;
+        remFrac = Math.max(0.0, Math.min(1.0, parsed));
+      }
+      const remNew = r4(remFrac * 100.0);
 
-      const is5h = winKey === "5h";
-      const endK = is5h ? "session5hEnd" : "weekly7dEnd";
-      const startK = is5h ? "session5hStart" : "weekly7dStart";
-      const offK = is5h ? "baselineOffset5h" : "baselineOffset7d";
-      const offCK = is5h ? "baselineCycle5hStart" : "baselineCycle7dStart";
-      const liveRemK = is5h ? "live5hRemainingPct" : "live7dRemainingPct";
-      const liveRstK = is5h ? "live5hResetIso" : "live7dResetIso";
-      const liveUpdK = is5h ? "live5hUpdatedAt" : "live7dUpdatedAt";
-      const lastRemK = is5h ? "lastRealRemaining5h" : "lastRealRemaining7d";
-      const limK = is5h ? "limit5h" : "limit7d";
-      const confK = is5h ? "confidence5h" : "confidence7d";
-      const smpK = is5h ? "samples5h" : "samples7d";
-      const splitK = is5h ? "baselineSplit5h" : "baselineSplit7d";
-
-      if ((!resetIso || resetIso.startsWith("1970-") || resetTs <= 0.0) && remPct >= 99.9) {
-        bSub[endK] = null;
-        bSub[startK] = null;
-        bSub[offK] = 0.0;
-        bSub[offCK] = null;
-        delete bSub[splitK];
-        bSub[liveRemK] = 100.0;
-        bSub[liveRstK] = null;
-        bSub[liveUpdK] = utcIso(curNow);
-        bSub[lastRemK] = 100.0;
-        results.push({
-          bucket: bkey,
-          window: winKey,
-          updatedCapacity: false,
-          method: "idle_100",
-          impliedLimit: null,
-          newLimit: Number(bSub[limK] || (is5h ? 96.0 : 320.0)),
-          baselineOffset: 0.0,
-          confidence: parseInt(bSub[confK] || 0, 10),
-          sampleCount: Array.isArray(bSub[smpK]) ? bSub[smpK].length : 0,
-        });
+      if (rstNew && parseIsoTs(rstNew) > 0 && parseIsoTs(rstNew) <= curNow) {
         continue;
       }
 
-      if (resetTs <= curNow) continue;
+      const is5h = winKey === "5h";
+      const liveRemK = is5h ? "live5hRemainingPct" : "live7dRemainingPct";
+      const liveRstK = is5h ? "live5hResetIso" : "live7dResetIso";
+      const liveUpdK = is5h ? "live5hUpdatedAt" : "live7dUpdatedAt";
+      const initBaseK = is5h ? "initialBaseline5hPct" : "initialBaseline7dPct";
+      const lastSyncTsK = is5h ? "lastSyncTs5h" : "lastSyncTs7d";
+      const lastSyncAccK = is5h ? "lastSyncAcc5h" : "lastSyncAcc7d";
 
-      const winSec = is5h ? WINDOW_5H_SEC : WINDOW_7D_SEC;
-      const cycleStartIso = utcIso(resetTs - winSec);
-      if (bSub[endK] && bSub[endK] !== resetIso) {
-        bSub[offK] = 0.0;
-        bSub[offCK] = null;
-        delete bSub[splitK];
+      const remOldRaw = bSub[liveRemK];
+      let remOld = remOldRaw !== undefined && remOldRaw !== null ? Number(remOldRaw) : null;
+      const rstOld = cleanResetIso(bSub[liveRstK]);
+
+      const idle100 = !rstNew && remNew >= 99.9;
+      const rstOldTs = rstOld ? parseIsoTs(rstOld) : 0.0;
+      const rstNewTs = rstNew ? parseIsoTs(rstNew) : 0.0;
+
+      let isNewCycle = false;
+      if (idle100) {
+        if (rstOld || (remOld !== null && remOld < 99.9) || Number(bSub[initBaseK] || 0) > 0) {
+          isNewCycle = true;
+        }
+      } else if (rstOld && rstOldTs > 0 && rstOldTs <= curNow) {
+        isNewCycle = true;
+      } else if (rstOld && rstNew && Math.abs(rstNewTs - rstOldTs) > 1800.0) {
+        isNewCycle = true;
+      } else if (remOld !== null && remNew > remOld + 3.0) {
+        isNewCycle = true;
       }
-      bSub[endK] = resetIso;
-      bSub[startK] = cycleStartIso;
-      bSub[liveRemK] = remPct;
-      bSub[liveRstK] = resetIso;
+
+      if (isNewCycle) {
+        resetWindows.push([bkey, winKey, rstNew]);
+        bSub[initBaseK] = 0.0;
+        remOld = 100.0;
+      }
+
+      const usedNew = r4(Math.max(0.0, 100.0 - remNew));
+      let attributedDelta = 0.0;
+
+      if (idle100) {
+        attributedDelta = 0.0;
+        bSub[initBaseK] = 0.0;
+      } else {
+        const cdRaw = cBDeltas && typeof cBDeltas === "object" ? cBDeltas[winKey] : null;
+        let cdVal = null;
+        if (cdRaw !== undefined && cdRaw !== null && typeof cdRaw !== "boolean") {
+          const parsedCd = Number(cdRaw);
+          if (Number.isFinite(parsedCd) && parsedCd >= 0.0) {
+            cdVal = Math.min(100.0, parsedCd);
+          }
+        }
+
+        if (remOld === null) {
+          if (isTurnSync && cdVal !== null) {
+            attributedDelta = r4(Math.min(usedNew, cdVal));
+            bSub[initBaseK] = r4(Math.max(0.0, usedNew - attributedDelta));
+          } else {
+            attributedDelta = 0.0;
+            bSub[initBaseK] = usedNew;
+          }
+        } else {
+          const serverDrop = Math.max(0.0, r4(remOld - remNew));
+          if (!isTurnSync) {
+            attributedDelta = 0.0;
+            if (serverDrop > 0.0) {
+              bSub[initBaseK] = r4(Number(bSub[initBaseK] || 0.0) + serverDrop);
+            }
+          } else if (cdVal !== null) {
+            const lastTsPrev = Number(bSub[lastSyncTsK] || 0.0);
+            const lastAccPrev = String(bSub[lastSyncAccK] || "");
+            const preTs = Number(clientPreTs || 0.0);
+            const otherSynced = preTs > 0.0 && lastTsPrev > preTs && lastAccPrev !== accountId;
+            attributedDelta = r4(otherSynced ? Math.min(serverDrop, cdVal) : cdVal);
+            if (serverDrop > attributedDelta) {
+              bSub[initBaseK] = r4(Number(bSub[initBaseK] || 0.0) + (serverDrop - attributedDelta));
+            }
+          } else {
+            attributedDelta = serverDrop;
+          }
+        }
+      }
+
+      bSub[liveRemK] = remNew;
+      bSub[liveRstK] = rstNew || null;
       bSub[liveUpdK] = utcIso(curNow);
-      const trackedVal = Number((is5h ? tracked.tracked5h : tracked.tracked7d) || 0);
-      const res = applySmartCalibration(
-        bSub,
-        winKey,
-        trackedVal,
-        cycleStartIso,
-        remPct,
-        curNow,
-        "ls_auto",
-        false,
-        resetIso
-      );
-      results.push({ bucket: bkey, ...res });
+      bSub[lastSyncTsK] = curNow;
+      bSub[lastSyncAccK] = accountId;
+      appliedAny = true;
+      deltasOut.push({
+        bucket: bkey,
+        window: winKey,
+        deltaPlanPct: attributedDelta,
+        resetIso: rstNew,
+        remainingPct: remNew,
+        isNewCycle,
+      });
     }
   }
 
-  if (results.length > 0) {
+  if (appliedAny) {
     sub.calibrated = true;
-    sub.lastCalibratedAt = utcIso(curNow);
     sub.lastLsSyncAt = utcIso(curNow);
-    sub.lastCalibrationResult = results;
   }
 
-  return { applied: results.length > 0, results };
+  return { applied: appliedAny, ignored: null, resetWindows, deltas: deltasOut };
 }
 
 export function evaluatePolicy(accountStatus, rawModel = "", isSubagentHeavy = false) {
@@ -607,6 +413,7 @@ export function evaluatePolicy(accountStatus, rawModel = "", isSubagentHeavy = f
 
   const warn1 = Number(accountStatus.warnPct1 || 80.0);
   const warn2 = Number(accountStatus.warnPct2 || 95.0);
+  const blockHeavySub = Boolean(accountStatus.blockHeavySubagents ?? true);
   const bucket = classifyBucket(rawModel);
   const bucketLabel = bucket === "claudeGpt" ? "Claude / GPT" : "Gemini";
 
@@ -629,6 +436,44 @@ export function evaluatePolicy(accountStatus, rawModel = "", isSubagentHeavy = f
 
   const p5 = Number(w5.personalPct || 0.0);
   const p7 = Number(w7.personalPct || 0.0);
+  const g5Rem = w5.familyRemainingPct !== undefined && w5.familyRemainingPct !== null ? Number(w5.familyRemainingPct) : 100.0;
+  const g7Rem = w7.familyRemainingPct !== undefined && w7.familyRemainingPct !== null ? Number(w7.familyRemainingPct) : 100.0;
+  const heavy = isHeavyModel(rawModel) || Boolean(isSubagentHeavy);
+
+  let exhaustedWin = null;
+  if (w5.quotaSource === "google_ls" && g5Rem <= 0.2) {
+    exhaustedWin = ["5h", "5-часовой", w5, g5Rem];
+  } else if (w7.quotaSource === "google_ls" && g7Rem <= 0.2) {
+    exhaustedWin = ["7d", "7-дневный", w7, g7Rem];
+  }
+
+  if (exhaustedWin) {
+    const [wk, wl, wobj, rem] = exhaustedWin;
+    const rstSec = parseInt(wobj.resetInSec || 0, 10);
+    const rstStr = rstSec > 0 ? formatDurationRu(rstSec) : "после сброса Google";
+    if (mode === "hard_block" || (mode === "heavy_only_block" && heavy)) {
+      return {
+        action: "block",
+        bucket,
+        window: wk,
+        usedPctOfPersonal: r1(Number(wobj.personalPct || 0.0)),
+        usedPctOfPlan: r1(Number(wobj.planPct || 0.0)),
+        resetInSec: rstSec,
+        thresholdBucket: "google_exhausted",
+        reason: `⛔ Общий пул Google (${bucketLabel}, ${wl}) исчерпан (осталось ${rem.toFixed(1)}%). Сброс через ${rstStr}.`,
+      };
+    }
+    return {
+      action: "warn",
+      bucket,
+      window: wk,
+      usedPctOfPersonal: r1(Number(wobj.personalPct || 0.0)),
+      usedPctOfPlan: r1(Number(wobj.planPct || 0.0)),
+      resetInSec: rstSec,
+      thresholdBucket: "google_exhausted_warn",
+      reason: `⚠️ **Family Quota Guard:** общий пул Google (${bucketLabel}, ${wl}) почти исчерпан (осталось ${rem.toFixed(1)}%). Сброс через ${rstStr}.`,
+    };
+  }
 
   let winKey, winLabel, win, personalPct;
   if (p7 >= p5) {
@@ -647,9 +492,19 @@ export function evaluatePolicy(accountStatus, rawModel = "", isSubagentHeavy = f
   const usedOfPlan = Number(win.planPct || 0.0);
   const resetInSec = parseInt(win.resetInSec || 0, 10);
   const resetStr = resetInSec > 0 ? formatDurationRu(resetInSec) : "после начала нового цикла";
-  const heavy = isHeavyModel(rawModel) || Boolean(isSubagentHeavy);
 
-  const r1 = (v) => Math.round(v * 10) / 10;
+  if (isSubagentHeavy && blockHeavySub && personalPct >= warn1 && (mode === "hard_block" || mode === "heavy_only_block")) {
+    return {
+      action: "block",
+      bucket,
+      window: winKey,
+      usedPctOfPersonal: r1(personalPct),
+      usedPctOfPlan: r1(usedOfPlan),
+      resetInSec,
+      thresholdBucket: "heavy_subagent_warn",
+      reason: `⛔ Тяжёлый субагент (${rawModel || "Pro/Claude"}) заблокирован (${displayName}): использовано ${personalPct.toFixed(1)}% лимита ${bucketLabel} (${winLabel}, порог ${warn1.toFixed(0)}%). Переключитесь на лёгкую модель (Flash / Hydrogen) или дождитесь сброса через ${resetStr}.`,
+    };
+  }
 
   if (personalPct >= 100.0) {
     if (mode === "hard_block") {
@@ -661,10 +516,7 @@ export function evaluatePolicy(accountStatus, rawModel = "", isSubagentHeavy = f
         usedPctOfPlan: r1(usedOfPlan),
         resetInSec,
         thresholdBucket: "100",
-        reason:
-          `⛔ Лимит Family Quota Guard исчерпан (${displayName}): ` +
-          `пул ${bucketLabel} (${winLabel}) использован на ${personalPct.toFixed(1)}% ` +
-          `от вашей квоты (${sharePct.toFixed(0)}% подписки). Сброс через ${resetStr}.`,
+        reason: `⛔ Лимит Family Quota Guard исчерпан (${displayName}): пул ${bucketLabel} (${winLabel}) использован на ${personalPct.toFixed(1)}% от вашей квоты (${sharePct.toFixed(0)}% подписки). Сброс через ${resetStr}.`,
       };
     }
     if (mode === "heavy_only_block") {
@@ -677,10 +529,7 @@ export function evaluatePolicy(accountStatus, rawModel = "", isSubagentHeavy = f
           usedPctOfPlan: r1(usedOfPlan),
           resetInSec,
           thresholdBucket: "100_heavy",
-          reason:
-            `⛔ Тяжёлая модель (${rawModel || "Pro/Claude"}) заблокирована (${displayName}): ` +
-            `пул ${bucketLabel} (${winLabel}) достиг ${personalPct.toFixed(1)}% вашей квоты (${sharePct.toFixed(0)}% подписки). ` +
-            `Переключитесь на лёгкую модель (Flash / Hydrogen) или дождитесь сброса через ${resetStr}.`,
+          reason: `⛔ Тяжёлая модель (${rawModel || "Pro/Claude"}) заблокирована (${displayName}): пул ${bucketLabel} (${winLabel}) достиг ${personalPct.toFixed(1)}% вашей квоты (${sharePct.toFixed(0)}% подписки). Переключитесь на лёгкую модель (Flash / Hydrogen) или дождитесь сброса через ${resetStr}.`,
         };
       }
       return {
@@ -691,9 +540,7 @@ export function evaluatePolicy(accountStatus, rawModel = "", isSubagentHeavy = f
         usedPctOfPlan: r1(usedOfPlan),
         resetInSec,
         thresholdBucket: "100_light_ok",
-        reason:
-          `⚠️ **Family Quota Guard (${displayName}):** пул ${bucketLabel} (${winLabel}) достиг ` +
-          `${personalPct.toFixed(1)}% вашей квоты. Тяжёлые модели заблокированы, но лёгкая модель (\`${rawModel}\`) разрешена.`,
+        reason: `⚠️ **Family Quota Guard (${displayName}):** пул ${bucketLabel} (${winLabel}) достиг ${personalPct.toFixed(1)}% вашей квоты. Тяжёлые модели заблокированы, но лёгкая модель (\`${rawModel}\`) разрешена.`,
       };
     }
     return {
@@ -704,9 +551,7 @@ export function evaluatePolicy(accountStatus, rawModel = "", isSubagentHeavy = f
       usedPctOfPlan: r1(usedOfPlan),
       resetInSec,
       thresholdBucket: "100_warn",
-      reason:
-        `⚠️ **Family Quota Guard (${displayName}):** пул ${bucketLabel} (${winLabel}) достиг ` +
-        `${personalPct.toFixed(1)}% вашей квоты (${sharePct.toFixed(0)}% подписки). Сброс через ${resetStr}.`,
+      reason: `⚠️ **Family Quota Guard (${displayName}):** пул ${bucketLabel} (${winLabel}) достиг ${personalPct.toFixed(1)}% вашей квоты (${sharePct.toFixed(0)}% подписки). Сброс через ${resetStr}.`,
     };
   }
 
@@ -719,9 +564,7 @@ export function evaluatePolicy(accountStatus, rawModel = "", isSubagentHeavy = f
       usedPctOfPlan: r1(usedOfPlan),
       resetInSec,
       thresholdBucket: "w2",
-      reason:
-        `⚠️ **Family Quota Guard (${displayName}):** использовано ${personalPct.toFixed(1)}% лимита ` +
-        `${bucketLabel} (${winLabel}, квота ${sharePct.toFixed(0)}%). Сброс через ${resetStr}.`,
+      reason: `⚠️ **Family Quota Guard (${displayName}):** использовано ${personalPct.toFixed(1)}% лимита ${bucketLabel} (${winLabel}, квота ${sharePct.toFixed(0)}%). Сброс через ${resetStr}.`,
     };
   }
 
@@ -734,9 +577,7 @@ export function evaluatePolicy(accountStatus, rawModel = "", isSubagentHeavy = f
       usedPctOfPlan: r1(usedOfPlan),
       resetInSec,
       thresholdBucket: "w1",
-      reason:
-        `⚡ **Family Quota Guard (${displayName}):** использовано ${personalPct.toFixed(1)}% лимита ` +
-        `${bucketLabel} (${winLabel}, квота ${sharePct.toFixed(0)}%).`,
+      reason: `⚡ **Family Quota Guard (${displayName}):** использовано ${personalPct.toFixed(1)}% лимита ${bucketLabel} (${winLabel}, квота ${sharePct.toFixed(0)}%).`,
     };
   }
 

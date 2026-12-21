@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""SQLite (WAL mode) persistence & quota aggregation for Family Quota Guard."""
+"""SQLite (WAL mode) persistence & direct-Google quota accounting for Family Quota Guard v4.0.
+
+100% API- and hash-compatible with Cloudflare Workers backend (PBKDF2 100k + HMAC session token).
+"""
 
 from __future__ import annotations
 
@@ -13,6 +16,8 @@ import sqlite3
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -21,23 +26,25 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from shared.quota_core import (  # noqa: E402
+    BUCKETS,
     ENFORCEMENT_MODES,
     SUBSCRIPTION_PRESETS,
-    WINDOW_5H_SEC,
-    WINDOW_7D_SEC,
-    apply_ls_snapshot_to_sub,
-    apply_smart_calibration,
-    compute_cycle_bounds,
+    WINDOWS,
+    clean_reset_iso,
+    compute_google_sync_deltas,
+    is_cycle_expired,
     parse_duration_to_sec,
     parse_iso_ts,
-    preview_sub_with_ls_bounds,
     utc_iso,
 )
+
+APP_VERSION = "4.0.0"
+MIRROR_MIN_INTERVAL_SEC = 60.0
 
 
 def _hash_secret(secret: str, salt: str | None = None) -> tuple[str, str]:
     s = salt or secrets.token_hex(16)
-    digest = hashlib.pbkdf2_hmac("sha256", secret.encode("utf-8"), s.encode("utf-8"), 120_000).hex()
+    digest = hashlib.pbkdf2_hmac("sha256", secret.encode("utf-8"), s.encode("utf-8"), 100_000).hex()
     return s, digest
 
 
@@ -48,15 +55,102 @@ def _verify_secret(secret: str, salt: str, expected_hash: str) -> bool:
     return hmac.compare_digest(digest, expected_hash)
 
 
-def _hash_account_token(token: str) -> str:
-    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+def _sha256_hex(val: str) -> str:
+    return hashlib.sha256(str(val or "").encode("utf-8")).hexdigest()
+
+
+def _derive_session_token(account_id: str, password_salt: str, password_hash: str) -> str:
+    mac = hmac.new(
+        password_hash.encode("utf-8"),
+        f"{account_id}:{password_salt}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    return "fqg_ses_" + mac[:40]
 
 
 def _slugify(name: str) -> str:
     s = re.sub(r"[^a-z0-9]+", "-", (name or "").lower()).strip("-")
-    if not s:
-        s = "member"
-    return s[:24]
+    return (s or "member")[:24]
+
+
+def _normalize_login(raw: Any) -> str:
+    s = str(raw or "").strip().lower()
+    s = re.sub(r"[^a-z0-9._@-]+", "", s)
+    return s[:48]
+
+
+def _r1(v: float) -> float:
+    return round(float(v or 0.0), 1)
+
+
+def _r4(v: float) -> float:
+    return round(float(v or 0.0), 4)
+
+
+def _parse_json_safe(raw: Any, fallback: Any) -> Any:
+    if not raw:
+        return fallback
+    if isinstance(raw, (dict, list)):
+        return raw
+    try:
+        v = json.loads(raw)
+        return v if isinstance(v, type(fallback)) else fallback
+    except Exception:
+        return fallback
+
+
+def default_subscription() -> dict[str, Any]:
+    return {
+        "plan": "ultra_5x",
+        "planLabel": SUBSCRIPTION_PRESETS["ultra_5x"]["label"],
+        "calibrated": False,
+        "autoCalibrateOnExhausted": True,
+        "lastLsSyncAt": None,
+        "primaryGoogleEmail": "",
+        "lastExhaustedAlert": None,
+        "gemini": {
+            "live5hRemainingPct": None,
+            "live5hResetIso": None,
+            "live5hUpdatedAt": None,
+            "initialBaseline5hPct": 0.0,
+            "live7dRemainingPct": None,
+            "live7dResetIso": None,
+            "live7dUpdatedAt": None,
+            "initialBaseline7dPct": 0.0,
+        },
+        "claudeGpt": {
+            "live5hRemainingPct": None,
+            "live5hResetIso": None,
+            "live5hUpdatedAt": None,
+            "initialBaseline5hPct": 0.0,
+            "live7dRemainingPct": None,
+            "live7dResetIso": None,
+            "live7dUpdatedAt": None,
+            "initialBaseline7dPct": 0.0,
+        },
+    }
+
+
+def default_defaults() -> dict[str, Any]:
+    return {
+        "defaultSharePct": 50.0,
+        "defaultEnforcementMode": "hard_block",
+        "warnPct1": 80.0,
+        "warnPct2": 95.0,
+        "blockHeavySubagents": True,
+        "offlineBehavior": "use_cache",
+    }
+
+
+def default_cluster() -> dict[str, Any]:
+    return {
+        "backupServerUrl": "",
+        "backupSyncSecret": "",
+        "redirectServerUrl": "",
+        "lastMirrorAt": None,
+        "lastMirrorTs": 0.0,
+        "lastMirrorStatus": "",
+    }
 
 
 class QuotaDatabase:
@@ -97,8 +191,11 @@ class QuotaDatabase:
                 """
                 CREATE TABLE IF NOT EXISTS accounts (
                     id TEXT PRIMARY KEY,
+                    login TEXT NOT NULL DEFAULT '',
                     display_name TEXT NOT NULL,
                     email TEXT NOT NULL DEFAULT '',
+                    password_salt TEXT NOT NULL DEFAULT '',
+                    password_hash TEXT NOT NULL DEFAULT '',
                     token_hash TEXT UNIQUE NOT NULL,
                     token_preview TEXT NOT NULL,
                     is_admin INTEGER NOT NULL DEFAULT 0,
@@ -134,6 +231,7 @@ class QuotaDatabase:
                     platform TEXT NOT NULL DEFAULT '',
                     plugin_version TEXT NOT NULL DEFAULT '',
                     enabled INTEGER NOT NULL DEFAULT 1,
+                    usage_json TEXT NOT NULL DEFAULT '{}',
                     first_seen_at TEXT NOT NULL,
                     last_seen_at TEXT NOT NULL,
                     last_model TEXT NOT NULL DEFAULT '',
@@ -144,27 +242,17 @@ class QuotaDatabase:
             cur.execute("CREATE INDEX IF NOT EXISTS idx_devices_account ON account_devices(account_id, last_seen_at DESC);")
             cur.execute(
                 """
-                CREATE TABLE IF NOT EXISTS usage_events (
-                    event_id TEXT PRIMARY KEY,
+                CREATE TABLE IF NOT EXISTS quota_ledger (
                     account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
-                    conv_id TEXT NOT NULL DEFAULT '',
-                    device_id TEXT NOT NULL DEFAULT '',
-                    hostname TEXT NOT NULL DEFAULT '',
-                    ts REAL NOT NULL,
-                    raw_model TEXT NOT NULL DEFAULT '',
-                    model_label TEXT NOT NULL DEFAULT '',
                     bucket TEXT NOT NULL,
-                    input_tokens INTEGER NOT NULL DEFAULT 0,
-                    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
-                    output_tokens INTEGER NOT NULL DEFAULT 0,
-                    quota_units REAL NOT NULL DEFAULT 0.0
+                    window_key TEXT NOT NULL,
+                    spent_plan_pct REAL NOT NULL DEFAULT 0.0,
+                    cycle_reset_iso TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (account_id, bucket, window_key)
                 );
                 """
             )
-            self._migrate_schema(cur)
-            cur.execute("CREATE INDEX IF NOT EXISTS idx_usage_acc_bucket_ts ON usage_events(account_id, bucket, ts);")
-            cur.execute("CREATE INDEX IF NOT EXISTS idx_usage_acc_dev_bucket_ts ON usage_events(account_id, device_id, bucket, ts);")
-            cur.execute("CREATE INDEX IF NOT EXISTS idx_usage_bucket_ts ON usage_events(bucket, ts);")
             cur.execute(
                 """
                 CREATE TABLE IF NOT EXISTS audit_log (
@@ -177,30 +265,30 @@ class QuotaDatabase:
                 """
             )
             cur.execute("CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log(id DESC);")
+            self._migrate_schema(cur)
             self._conn.commit()
 
     def _migrate_schema(self, cur: sqlite3.Cursor) -> None:
         acc_cols = {r["name"] for r in cur.execute("PRAGMA table_info(accounts)").fetchall()}
-        if "reset_gemini_ts" not in acc_cols:
-            cur.execute("ALTER TABLE accounts ADD COLUMN reset_gemini_ts REAL NOT NULL DEFAULT 0.0")
-        if "reset_claude_ts" not in acc_cols:
-            cur.execute("ALTER TABLE accounts ADD COLUMN reset_claude_ts REAL NOT NULL DEFAULT 0.0")
+        if "login" not in acc_cols:
+            cur.execute("ALTER TABLE accounts ADD COLUMN login TEXT NOT NULL DEFAULT ''")
+        if "password_salt" not in acc_cols:
+            cur.execute("ALTER TABLE accounts ADD COLUMN password_salt TEXT NOT NULL DEFAULT ''")
+        if "password_hash" not in acc_cols:
+            cur.execute("ALTER TABLE accounts ADD COLUMN password_hash TEXT NOT NULL DEFAULT ''")
+        cur.execute("UPDATE accounts SET login = LOWER(id) WHERE login = '' OR login IS NULL")
+        cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_login ON accounts(login) WHERE login != ''")
 
-        ev_cols = {r["name"] for r in cur.execute("PRAGMA table_info(usage_events)").fetchall()}
-        if "device_id" not in ev_cols:
-            cur.execute("ALTER TABLE usage_events ADD COLUMN device_id TEXT NOT NULL DEFAULT ''")
-        if "hostname" not in ev_cols:
-            cur.execute("ALTER TABLE usage_events ADD COLUMN hostname TEXT NOT NULL DEFAULT ''")
+        dev_cols = {r["name"] for r in cur.execute("PRAGMA table_info(account_devices)").fetchall()}
+        if "usage_json" not in dev_cols:
+            cur.execute("ALTER TABLE account_devices ADD COLUMN usage_json TEXT NOT NULL DEFAULT '{}'")
 
     def _get_setting(self, key: str) -> dict[str, Any] | None:
         row = self._conn.execute("SELECT value_json FROM settings WHERE key = ?", (key,)).fetchone()
         if not row:
             return None
-        try:
-            val = json.loads(row["value_json"])
-            return val if isinstance(val, dict) else None
-        except Exception:
-            return None
+        val = _parse_json_safe(row["value_json"], {})
+        return val if isinstance(val, dict) else None
 
     def _set_setting(self, key: str, value: dict[str, Any]) -> None:
         self._conn.execute(
@@ -222,198 +310,534 @@ class QuotaDatabase:
         with self._lock:
             now_iso = utc_iso()
             if self._get_setting("subscription") is None:
-                preset = SUBSCRIPTION_PRESETS["ultra_5x"]
-                sub = {
-                    "plan": "ultra_5x",
-                    "planLabel": preset["label"],
-                    "calibrated": False,
-                    "autoCalibrateOnExhausted": True,
-                    "lastCalibratedAt": None,
-                    "lastExhaustedAlert": None,
-                    "gemini": {
-                        "limit5h": preset["limit5h"],
-                        "limit7d": preset["limit7d"],
-                        "session5hStart": None,
-                        "weekly7dStart": None,
-                        "lastRealRemaining5h": None,
-                        "lastRealRemaining7d": None,
-                    },
-                    "claudeGpt": {
-                        "limit5h": preset["limit5h"],
-                        "limit7d": preset["limit7d"],
-                        "session5hStart": None,
-                        "weekly7dStart": None,
-                        "lastRealRemaining5h": None,
-                        "lastRealRemaining7d": None,
-                    },
-                }
-                self._set_setting("subscription", sub)
-
+                self._set_setting("subscription", default_subscription())
             if self._get_setting("defaults") is None:
-                self._set_setting(
-                    "defaults",
-                    {
-                        "defaultSharePct": 50.0,
-                        "defaultEnforcementMode": "hard_block",
-                        "warnPct1": 80.0,
-                        "warnPct2": 95.0,
-                        "blockHeavySubagents": True,
-                        "offlineBehavior": "use_cache",
-                    },
-                )
+                self._set_setting("defaults", default_defaults())
+            if self._get_setting("cluster") is None:
+                self._set_setting("cluster", default_cluster())
+
+            env_admin_token = os.environ.get("QUOTA_ADMIN_TOKEN", "").strip()
+            env_admin_login = _normalize_login(os.environ.get("QUOTA_ADMIN_LOGIN", ""))
+            env_admin_password = os.environ.get("QUOTA_ADMIN_PASSWORD", "")
 
             if self._get_setting("auth") is None:
-                admin_token = os.environ.get("QUOTA_ADMIN_TOKEN") or ("fqg_adm_" + secrets.token_hex(16))
-                salt, token_hash = _hash_secret(admin_token)
-                pin = os.environ.get("QUOTA_ADMIN_PIN", "").strip()
-                pin_salt, pin_hash = _hash_secret(pin) if pin else ("", "")
-                self._set_setting(
-                    "auth",
-                    {
-                        "adminTokenSalt": salt,
-                        "adminTokenHash": token_hash,
-                        "adminPinSalt": pin_salt,
-                        "adminPinHash": pin_hash,
-                        "hasPin": bool(pin),
-                    },
+                auth_obj: dict[str, Any] = {}
+                if env_admin_token:
+                    s, h = _hash_secret(env_admin_token)
+                    auth_obj["adminTokenSalt"] = s
+                    auth_obj["adminTokenHash"] = h
+                self._set_setting("auth", auth_obj)
+
+            existing = self._conn.execute("SELECT COUNT(*) AS cnt FROM accounts").fetchone()["cnt"]
+            if existing == 0 and env_admin_login and env_admin_password:
+                salt, pw_hash = _hash_secret(env_admin_password)
+                ses_tok = _derive_session_token("admin", salt, pw_hash)
+                self._conn.execute(
+                    """
+                    INSERT INTO accounts(
+                        id, login, display_name, email, password_salt, password_hash,
+                        token_hash, token_preview, is_admin, enabled,
+                        gemini_5h_pct, gemini_7d_pct, claude_5h_pct, claude_7d_pct,
+                        enforcement_mode, warn_pct_1, warn_pct_2, block_heavy_subagents, created_at
+                    ) VALUES ('admin', ?, 'Администратор', '', ?, ?, ?, ?, 1, 1, 50.0, 50.0, 50.0, 50.0, 'warn_only', 80.0, 95.0, 0, ?)
+                    """,
+                    (env_admin_login, salt, pw_hash, _sha256_hex(ses_tok), f"login:{env_admin_login}", now_iso),
                 )
+                self._log_audit("admin", "admin_setup", {"login": env_admin_login})
+            self._conn.commit()
 
-                # Create default admin account if none exist
-                existing = self._conn.execute("SELECT COUNT(*) AS cnt FROM accounts").fetchone()["cnt"]
-                admin_acct_token = ""
-                if existing == 0:
-                    admin_acct_token = "fqg_usr_" + secrets.token_hex(16)
-                    self._conn.execute(
-                        """
-                        INSERT INTO accounts(
-                            id, display_name, email, token_hash, token_preview,
-                            is_admin, enabled, gemini_5h_pct, gemini_7d_pct,
-                            claude_5h_pct, claude_7d_pct, enforcement_mode,
-                            warn_pct_1, warn_pct_2, block_heavy_subagents, created_at
-                        ) VALUES (?, ?, ?, ?, ?, 1, 1, 50.0, 50.0, 50.0, 50.0, 'warn_only', 80.0, 95.0, 0, ?)
-                        """,
-                        (
-                            "admin",
-                            "Администратор",
-                            "",
-                            _hash_account_token(admin_acct_token),
-                            admin_acct_token[:12] + "...",
-                            now_iso,
-                        ),
-                    )
-                    self._log_audit("admin", "account_created", {"displayName": "Администратор", "isAdmin": True})
-
-                self._conn.commit()
-                try:
-                    self.bootstrap_path.write_text(
-                        json.dumps(
-                            {
-                                "createdAt": now_iso,
-                                "adminToken": admin_token,
-                                "adminAccountId": "admin",
-                                "adminAccountToken": admin_acct_token,
-                                "note": "Keep this file secret. Admin can also set a PIN in the Admin UI.",
-                            },
-                            indent=2,
-                            ensure_ascii=False,
-                        )
-                        + "\n",
-                        encoding="utf-8",
-                    )
-                except OSError:
-                    pass
-            else:
-                self._conn.commit()
-
-    def verify_admin(self, credential: str) -> bool:
-        if not credential:
-            return False
+    def get_subscription(self) -> dict[str, Any]:
         with self._lock:
+            base = default_subscription()
+            saved = self._get_setting("subscription") or {}
+            base.update(saved)
+            for bk in BUCKETS:
+                b = default_subscription()[bk]
+                b.update(base.get(bk) or {})
+                base[bk] = b
+            return base
+
+    def get_defaults(self) -> dict[str, Any]:
+        with self._lock:
+            base = default_defaults()
+            base.update(self._get_setting("defaults") or {})
+            return base
+
+    def get_cluster(self) -> dict[str, Any]:
+        with self._lock:
+            base = default_cluster()
+            base.update(self._get_setting("cluster") or {})
+            return base
+
+    def public_cluster(self) -> dict[str, Any]:
+        c = self.get_cluster()
+        return {
+            "backupServerUrl": str(c.get("backupServerUrl") or ""),
+            "hasBackupSecret": bool(c.get("backupSyncSecret")),
+            "redirectServerUrl": str(c.get("redirectServerUrl") or ""),
+            "lastMirrorAt": c.get("lastMirrorAt"),
+            "lastMirrorStatus": str(c.get("lastMirrorStatus") or ""),
+        }
+
+    def needs_admin_setup(self) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM accounts WHERE is_admin = 1 AND password_hash != '' LIMIT 1"
+            ).fetchone()
+            return row is None
+
+    def has_any_accounts(self) -> bool:
+        with self._lock:
+            row = self._conn.execute("SELECT COUNT(*) AS cnt FROM accounts").fetchone()
+            return int(row["cnt"] or 0) > 0
+
+    def verify_admin(self, cred: str) -> bool:
+        token = str(cred or "").strip()
+        if not token:
+            return False
+        env_tok = os.environ.get("QUOTA_ADMIN_TOKEN", "").strip()
+        if env_tok and hmac.compare_digest(_sha256_hex(token), _sha256_hex(env_tok)):
+            return True
+        th = _sha256_hex(token)
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM accounts WHERE is_admin = 1 AND enabled = 1 AND token_hash = ?",
+                (th,),
+            ).fetchone()
+            if row is not None:
+                return True
             auth = self._get_setting("auth") or {}
-        if _verify_secret(credential, str(auth.get("adminTokenSalt") or ""), str(auth.get("adminTokenHash") or "")):
-            return True
-        if auth.get("hasPin") and _verify_secret(
-            credential, str(auth.get("adminPinSalt") or ""), str(auth.get("adminPinHash") or "")
-        ):
-            return True
+            if auth.get("adminTokenSalt") and auth.get("adminTokenHash"):
+                return _verify_secret(token, auth["adminTokenSalt"], auth["adminTokenHash"])
+            return False
+
+    def verify_cluster_secret(self, secret: str) -> bool:
+        sec = str(secret or "").strip()
+        if not sec:
+            return False
+        candidates = [
+            os.environ.get("QUOTA_ADMIN_TOKEN", "").strip(),
+            str(self.get_cluster().get("backupSyncSecret") or "").strip(),
+        ]
+        for cand in candidates:
+            if cand and hmac.compare_digest(_sha256_hex(sec), _sha256_hex(cand)):
+                return True
         return False
 
     def authenticate_account(self, token: str) -> dict[str, Any] | None:
-        if not token:
+        clean = str(token or "").strip()
+        if not clean:
             return None
-        th = _hash_account_token(token.strip())
+        th = _sha256_hex(clean)
         with self._lock:
             row = self._conn.execute("SELECT * FROM accounts WHERE token_hash = ?", (th,)).fetchone()
             return dict(row) if row else None
 
-    def get_subscription(self) -> dict[str, Any]:
+    def setup_admin(self, login_raw: str, password: str, display_name: str = "Администратор", setup_token: str = "") -> dict[str, Any]:
         with self._lock:
-            sub = self._get_setting("subscription") or {}
-        return sub
-
-    def get_defaults(self) -> dict[str, Any]:
-        with self._lock:
-            return self._get_setting("defaults") or {}
-
-    def ingest_events(
-        self,
-        account_id: str,
-        events: list[dict[str, Any]],
-        device_id: str = "",
-        hostname: str = "",
-    ) -> int:
-        if not events:
-            return 0
-        inserted = 0
-        with self._lock:
-            for ev in events:
-                eid = str(ev.get("event_id") or "")
-                if not eid:
-                    continue
-                ev_dev = str(ev.get("device_id") or device_id or "")
-                ev_host = str(ev.get("hostname") or hostname or "")
-                cur = self._conn.execute(
-                    """
-                    INSERT OR IGNORE INTO usage_events(
-                        event_id, account_id, conv_id, device_id, hostname, ts, raw_model, model_label,
-                        bucket, input_tokens, cache_read_tokens, output_tokens, quota_units
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        eid,
-                        account_id,
-                        str(ev.get("conv_id") or ""),
-                        ev_dev,
-                        ev_host,
-                        float(ev.get("ts") or time.time()),
-                        str(ev.get("raw_model") or ""),
-                        str(ev.get("model_label") or ""),
-                        "claudeGpt" if ev.get("bucket") == "claudeGpt" else "gemini",
-                        int(ev.get("input_tokens") or 0),
-                        int(ev.get("cache_read_tokens") or 0),
-                        int(ev.get("output_tokens") or 0),
-                        float(ev.get("quota_units") or 0.0),
-                    ),
+            if not self.needs_admin_setup():
+                raise PermissionError("Администратор уже настроен")
+            env_tok = os.environ.get("QUOTA_ADMIN_TOKEN", "").strip()
+            if env_tok and self.has_any_accounts():
+                if not setup_token or not hmac.compare_digest(_sha256_hex(setup_token), _sha256_hex(env_tok)):
+                    raise ValueError("auth_required")
+            login = _normalize_login(login_raw or "admin")
+            if len(login) < 2:
+                raise ValueError("Логин должен быть минимум 2 символа")
+            if len(password) < 4:
+                raise ValueError("Пароль должен быть минимум 4 символа")
+            salt, pw_hash = _hash_secret(password)
+            existing_adm = self._conn.execute("SELECT * FROM accounts WHERE is_admin = 1 LIMIT 1").fetchone()
+            acc_id = existing_adm["id"] if existing_adm else "admin"
+            ses_tok = _derive_session_token(acc_id, salt, pw_hash)
+            th = _sha256_hex(ses_tok)
+            if existing_adm:
+                self._conn.execute(
+                    "UPDATE accounts SET login = ?, password_salt = ?, password_hash = ?, token_hash = ?, token_preview = ?, enabled = 1 WHERE id = ?",
+                    (login, salt, pw_hash, th, f"login:{login}", acc_id),
                 )
-                if cur.rowcount > 0:
-                    inserted += 1
+            else:
+                self._conn.execute(
+                    """
+                    INSERT INTO accounts(
+                        id, login, display_name, email, password_salt, password_hash,
+                        token_hash, token_preview, is_admin, enabled,
+                        gemini_5h_pct, gemini_7d_pct, claude_5h_pct, claude_7d_pct,
+                        enforcement_mode, warn_pct_1, warn_pct_2, block_heavy_subagents, created_at
+                    ) VALUES (?, ?, ?, '', ?, ?, ?, ?, 1, 1, 50.0, 50.0, 50.0, 50.0, 'warn_only', 80.0, 95.0, 0, ?)
+                    """,
+                    (acc_id, login, display_name or "Администратор", salt, pw_hash, th, f"login:{login}", utc_iso()),
+                )
+            self._log_audit(acc_id, "admin_setup", {"login": login})
             self._conn.commit()
-        return inserted
+            acc_row = dict(self._conn.execute("SELECT * FROM accounts WHERE id = ?", (acc_id,)).fetchone())
+            cl = self.public_cluster()
+            return {
+                "ok": True,
+                "sessionToken": ses_tok,
+                "login": login,
+                "isAdmin": True,
+                "account": self.build_account_status(acc_row),
+                "overview": self.build_admin_overview(),
+                "redirectServerUrl": cl["redirectServerUrl"],
+                "backupServerUrl": cl["backupServerUrl"],
+            }
+
+    def login_with_password(self, login_raw: str, password: str) -> dict[str, Any]:
+        login = _normalize_login(login_raw)
+        if not login or not password:
+            raise ValueError("Введите логин и пароль")
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM accounts WHERE LOWER(login) = ? OR LOWER(id) = ? LIMIT 1",
+                (login, login),
+            ).fetchone()
+            if not row:
+                raise PermissionError("Неверный логин или пароль")
+            acc = dict(row)
+            if not acc.get("password_hash") or not acc.get("password_salt"):
+                raise PermissionError("Для этого аккаунта пароль ещё не задан администратором")
+            if not _verify_secret(password, acc["password_salt"], acc["password_hash"]):
+                raise PermissionError("Неверный логин или пароль")
+            ses_tok = _derive_session_token(acc["id"], acc["password_salt"], acc["password_hash"])
+            cl = self.public_cluster()
+            out: dict[str, Any] = {
+                "ok": True,
+                "sessionToken": ses_tok,
+                "login": str(acc.get("login") or acc["id"]).lower(),
+                "isAdmin": bool(acc["is_admin"]),
+                "account": self.build_account_status(acc),
+                "redirectServerUrl": cl["redirectServerUrl"],
+                "backupServerUrl": cl["backupServerUrl"],
+            }
+            if acc["is_admin"]:
+                out["overview"] = self.build_admin_overview()
+            return out
+
+    def bootstrap_admin(self, body: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            login = _normalize_login(body.get("login") or "admin")
+            password = str(body.get("password") or "")
+            display_name = str(body.get("displayName") or "Администратор").strip()
+            ses_tok = str(body.get("adminAccountToken") or "").strip()
+            adm = self._conn.execute("SELECT * FROM accounts WHERE is_admin = 1 LIMIT 1").fetchone()
+            if not adm:
+                salt, pw_hash = ("", "")
+                if password:
+                    salt, pw_hash = _hash_secret(password)
+                    ses_tok = _derive_session_token("admin", salt, pw_hash)
+                elif not ses_tok:
+                    ses_tok = "fqg_usr_" + secrets.token_hex(16)
+                self._conn.execute(
+                    """
+                    INSERT INTO accounts(
+                        id, login, display_name, email, password_salt, password_hash,
+                        token_hash, token_preview, is_admin, enabled,
+                        gemini_5h_pct, gemini_7d_pct, claude_5h_pct, claude_7d_pct,
+                        enforcement_mode, warn_pct_1, warn_pct_2, block_heavy_subagents, created_at
+                    ) VALUES ('admin', ?, ?, '', ?, ?, ?, ?, 1, 1, 50.0, 50.0, 50.0, 50.0, 'warn_only', 80.0, 95.0, 0, ?)
+                    """,
+                    (login, display_name, salt, pw_hash, _sha256_hex(ses_tok), f"login:{login}" if password else ses_tok[:12] + "...", utc_iso()),
+                )
+                self._log_audit("admin", "account_created", {"login": login, "isAdmin": True})
+                self._conn.commit()
+                return {"ok": True, "created": True, "adminAccountId": "admin", "login": login, "adminAccountToken": ses_tok}
+
+            if password:
+                salt, pw_hash = _hash_secret(password)
+                ses_tok = _derive_session_token(adm["id"], salt, pw_hash)
+                self._conn.execute(
+                    "UPDATE accounts SET login = ?, password_salt = ?, password_hash = ?, token_hash = ?, token_preview = ? WHERE id = ?",
+                    (login, salt, pw_hash, _sha256_hex(ses_tok), f"login:{login}", adm["id"]),
+                )
+                self._conn.commit()
+                return {"ok": True, "created": False, "updated": True, "adminAccountId": adm["id"], "login": login, "adminAccountToken": ses_tok}
+            if body.get("forceSyncToken") and ses_tok:
+                self._conn.execute(
+                    "UPDATE accounts SET token_hash = ?, token_preview = ? WHERE id = ?",
+                    (_sha256_hex(ses_tok), ses_tok[:12] + "...", adm["id"]),
+                )
+                self._conn.commit()
+                return {"ok": True, "created": False, "updated": True, "adminAccountId": adm["id"], "login": adm["login"] or adm["id"], "adminAccountToken": ses_tok}
+            return {"ok": True, "created": False, "adminAccountId": adm["id"], "login": adm["login"] or adm["id"]}
+
+    def _load_ledger_map(self) -> dict[tuple[str, str, str], dict[str, Any]]:
+        rows = self._conn.execute("SELECT * FROM quota_ledger").fetchall()
+        return {(str(r["account_id"]), str(r["bucket"]), str(r["window_key"])): dict(r) for r in rows}
+
+    def _window_view(
+        self,
+        sub: dict[str, Any],
+        ledger_map: dict[tuple[str, str, str], dict[str, Any]],
+        bucket: str,
+        win_key: str,
+        account_row: dict[str, Any] | None,
+        now_sec: float,
+    ) -> dict[str, Any]:
+        b_sub = sub.get(bucket) or {}
+        is_5h = win_key == "5h"
+        live_rem_raw = b_sub.get("live5hRemainingPct" if is_5h else "live7dRemainingPct")
+        live_rst_iso = clean_reset_iso(b_sub.get("live5hResetIso" if is_5h else "live7dResetIso"))
+        live_upd_iso = b_sub.get("live5hUpdatedAt" if is_5h else "live7dUpdatedAt")
+        expired = is_cycle_expired(live_rst_iso, now_sec)
+        has_live = live_rem_raw is not None
+
+        share_pct = 100.0
+        if account_row:
+            if bucket == "gemini":
+                share_pct = float(account_row["gemini_5h_pct" if is_5h else "gemini_7d_pct"])
+            else:
+                share_pct = float(account_row["claude_5h_pct" if is_5h else "claude_7d_pct"])
+        eff_share = max(0.1, share_pct)
+
+        if expired:
+            return {
+                "familyUsedUnits": 0.0,
+                "familyLimitUnits": 100.0,
+                "familyPct": 0.0,
+                "familyRemainingPct": 100.0,
+                "quotaSource": "google_ls",
+                "liveUpdatedAt": live_upd_iso,
+                "usedUnits": 0.0,
+                "personalLimitUnits": _r1(share_pct),
+                "sharePct": _r1(share_pct),
+                "personalPct": 0.0,
+                "personalRemainingPct": 100.0,
+                "planPct": 0.0,
+                "resetInSec": 0,
+                "resetIso": None,
+                "active": False,
+                "calls": 0,
+                "tokens": 0,
+                "uncachedTokens": 0,
+                "cacheTokens": 0,
+            }
+
+        if not has_live:
+            return {
+                "familyUsedUnits": 0.0,
+                "familyLimitUnits": 100.0,
+                "familyPct": 0.0,
+                "familyRemainingPct": 100.0,
+                "quotaSource": "awaiting_ls",
+                "liveUpdatedAt": None,
+                "usedUnits": 0.0,
+                "personalLimitUnits": _r1(share_pct),
+                "sharePct": _r1(share_pct),
+                "personalPct": 0.0,
+                "personalRemainingPct": 100.0,
+                "planPct": 0.0,
+                "resetInSec": 0,
+                "resetIso": None,
+                "active": False,
+                "calls": 0,
+                "tokens": 0,
+                "uncachedTokens": 0,
+                "cacheTokens": 0,
+            }
+
+        fam_rem = _r1(max(0.0, min(100.0, float(live_rem_raw))))
+        fam_pct = _r1(max(0.0, 100.0 - fam_rem))
+        live_rst_ts = parse_iso_ts(live_rst_iso) if live_rst_iso else 0.0
+        reset_in_sec = max(0, int(live_rst_ts - now_sec)) if live_rst_ts > now_sec else 0
+
+        raw_plan_pct = 0.0
+        if account_row:
+            lr = ledger_map.get((account_row["id"], bucket, win_key))
+            if lr:
+                lr_rst = clean_reset_iso(lr.get("cycle_reset_iso"))
+                if not live_rst_iso or not lr_rst or abs(parse_iso_ts(lr_rst) - live_rst_ts) <= 1800.0:
+                    raw_plan_pct = max(0.0, float(lr.get("spent_plan_pct") or 0.0))
+        else:
+            raw_plan_pct = fam_pct
+
+        plan_pct = _r1(raw_plan_pct) if account_row else fam_pct
+        personal_pct = _r1((raw_plan_pct / eff_share) * 100.0) if account_row else fam_pct
+        return {
+            "familyUsedUnits": fam_pct,
+            "familyLimitUnits": 100.0,
+            "familyPct": fam_pct,
+            "familyRemainingPct": fam_rem,
+            "quotaSource": "google_ls",
+            "liveUpdatedAt": live_upd_iso,
+            "usedUnits": plan_pct,
+            "personalLimitUnits": _r1(share_pct),
+            "sharePct": _r1(share_pct),
+            "personalPct": personal_pct,
+            "personalRemainingPct": max(0.0, _r1(100.0 - personal_pct)),
+            "planPct": plan_pct,
+            "resetInSec": reset_in_sec,
+            "resetIso": live_rst_iso or None,
+            "active": fam_pct > 0 or reset_in_sec > 0,
+            "calls": 0,
+            "tokens": 0,
+            "uncachedTokens": 0,
+            "cacheTokens": 0,
+        }
+
+    def _build_buckets_view(
+        self,
+        sub: dict[str, Any],
+        ledger_map: dict[tuple[str, str, str], dict[str, Any]],
+        account_row: dict[str, Any] | None,
+        now_sec: float,
+    ) -> dict[str, Any]:
+        return {
+            bk: {
+                "label": "Claude / GPT" if bk == "claudeGpt" else "Gemini",
+                "session5h": self._window_view(sub, ledger_map, bk, "5h", account_row, now_sec),
+                "weekly7d": self._window_view(sub, ledger_map, bk, "7d", account_row, now_sec),
+            }
+            for bk in BUCKETS
+        }
+
+    def _format_device(self, sub: dict[str, Any], dr: dict[str, Any], shares: dict[str, float], now_sec: float) -> dict[str, Any]:
+        usage = _parse_json_safe(dr.get("usage_json"), {})
+
+        def fmt_win(bk: str, wk: str, sh: float) -> dict[str, Any]:
+            b_sub = sub.get(bk) or {}
+            live_rst = clean_reset_iso(b_sub.get("live5hResetIso" if wk == "5h" else "live7dResetIso"))
+            if is_cycle_expired(live_rst, now_sec):
+                return {"planPct": 0.0, "personalPct": 0.0, "turns": 0}
+            entry = usage.get(f"{bk}_{wk}") if isinstance(usage.get(f"{bk}_{wk}"), dict) else {}
+            e_rst = clean_reset_iso(entry.get("resetIso"))
+            if live_rst and e_rst and abs(parse_iso_ts(e_rst) - parse_iso_ts(live_rst)) > 1800.0:
+                return {"planPct": 0.0, "personalPct": 0.0, "turns": 0}
+            pct = max(0.0, float(entry.get("pct") or 0.0))
+            turns = int(entry.get("turns") or 0)
+            return {"planPct": _r1(pct), "personalPct": _r1((pct / max(0.1, sh)) * 100.0), "turns": turns}
+
+        return {
+            "deviceId": str(dr["device_id"]),
+            "deviceName": str(dr.get("device_name") or dr.get("hostname") or dr["device_id"]),
+            "hostname": str(dr.get("hostname") or ""),
+            "platform": str(dr.get("platform") or ""),
+            "pluginVersion": str(dr.get("plugin_version") or ""),
+            "enabled": bool(dr.get("enabled", 1)),
+            "firstSeenAt": dr.get("first_seen_at"),
+            "lastSeenAt": dr.get("last_seen_at"),
+            "lastModel": dr.get("last_model") or "",
+            "gemini5h": fmt_win("gemini", "5h", shares["g5"]),
+            "gemini7d": fmt_win("gemini", "7d", shares["g7"]),
+            "claude5h": fmt_win("claudeGpt", "5h", shares["c5"]),
+            "claude7d": fmt_win("claudeGpt", "7d", shares["c7"]),
+        }
+
+    def build_account_status(
+        self,
+        acc_row: dict[str, Any],
+        now_sec: float | None = None,
+        sub: dict[str, Any] | None = None,
+        ledger_map: dict[tuple[str, str, str], dict[str, Any]] | None = None,
+        dev_rows: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            cur_now = time.time() if now_sec is None else float(now_sec)
+            eff_sub = sub if sub is not None else self.get_subscription()
+            eff_ledger = ledger_map if ledger_map is not None else self._load_ledger_map()
+            if dev_rows is None:
+                rows = self._conn.execute(
+                    "SELECT * FROM account_devices WHERE account_id = ? ORDER BY last_seen_at DESC",
+                    (acc_row["id"],),
+                ).fetchall()
+                dev_rows = [dict(r) for r in rows]
+
+            shares = {
+                "g5": float(acc_row["gemini_5h_pct"]),
+                "g7": float(acc_row["gemini_7d_pct"]),
+                "c5": float(acc_row["claude_5h_pct"]),
+                "c7": float(acc_row["claude_7d_pct"]),
+            }
+            buckets = self._build_buckets_view(eff_sub, eff_ledger, acc_row, cur_now)
+            devs = [self._format_device(eff_sub, d, shares, cur_now) for d in dev_rows]
+            return {
+                "id": acc_row["id"],
+                "login": str(acc_row.get("login") or acc_row["id"]).lower(),
+                "displayName": acc_row["display_name"],
+                "email": acc_row.get("email") or "",
+                "hasPassword": bool(acc_row.get("password_hash")),
+                "tokenPreview": acc_row.get("token_preview") or "",
+                "isAdmin": bool(acc_row["is_admin"]),
+                "enabled": bool(acc_row["enabled"]),
+                "enforcementMode": acc_row.get("enforcement_mode") or "hard_block",
+                "warnPct1": float(acc_row.get("warn_pct_1") or 80.0),
+                "warnPct2": float(acc_row.get("warn_pct_2") or 95.0),
+                "blockHeavySubagents": bool(acc_row.get("block_heavy_subagents", 1)),
+                "gemini5hPct": shares["g5"],
+                "gemini7dPct": shares["g7"],
+                "claude5hPct": shares["c5"],
+                "claude7dPct": shares["c7"],
+                "lastSeenAt": acc_row.get("last_seen_at"),
+                "lastHostname": acc_row.get("last_hostname"),
+                "lastModel": acc_row.get("last_model"),
+                "createdAt": acc_row.get("created_at"),
+                "deviceCount": len(devs),
+                "activeDeviceCount": sum(1 for d in devs if d["enabled"]),
+                "devices": devs,
+                "gemini": buckets["gemini"],
+                "claudeGpt": buckets["claudeGpt"],
+                "subscription": {
+                    "plan": eff_sub.get("plan", "ultra_5x"),
+                    "planLabel": eff_sub.get("planLabel", "Google AI Ultra (5x)"),
+                    "calibrated": bool(eff_sub.get("calibrated")),
+                    "lastLsSyncAt": eff_sub.get("lastLsSyncAt"),
+                    "primaryGoogleEmail": eff_sub.get("primaryGoogleEmail") or None,
+                },
+            }
+
+    def build_admin_overview(self, now_sec: float | None = None) -> dict[str, Any]:
+        with self._lock:
+            cur_now = time.time() if now_sec is None else float(now_sec)
+            sub = self.get_subscription()
+            defaults = self.get_defaults()
+            ledger_map = self._load_ledger_map()
+            family_pool = self._build_buckets_view(sub, ledger_map, None, cur_now)
+
+            acc_rows = [dict(r) for r in self._conn.execute("SELECT * FROM accounts ORDER BY is_admin DESC, created_at ASC").fetchall()]
+            dev_rows = [dict(r) for r in self._conn.execute("SELECT * FROM account_devices ORDER BY last_seen_at DESC").fetchall()]
+            devs_by_acc: dict[str, list[dict[str, Any]]] = {}
+            for dr in dev_rows:
+                devs_by_acc.setdefault(str(dr["account_id"]), []).append(dr)
+
+            accounts = [
+                self.build_account_status(a, cur_now, sub=sub, ledger_map=ledger_map, dev_rows=devs_by_acc.get(a["id"], []))
+                for a in acc_rows
+            ]
+            audit_rows = self._conn.execute("SELECT id, ts, account_id, event_type, details_json FROM audit_log ORDER BY id DESC LIMIT 50").fetchall()
+            audit_log = [
+                {
+                    "id": ar["id"],
+                    "ts": ar["ts"],
+                    "accountId": ar["account_id"],
+                    "eventType": ar["event_type"],
+                    "details": _parse_json_safe(ar["details_json"], {}),
+                }
+                for ar in audit_rows
+            ]
+            return {
+                "generatedAt": utc_iso(cur_now),
+                "version": APP_VERSION,
+                "subscription": sub,
+                "defaults": defaults,
+                "cluster": self.public_cluster(),
+                "familyPool": family_pool,
+                "accounts": accounts,
+                "auditLog": audit_log,
+            }
 
     def touch_device(
         self,
         account_id: str,
-        device_id: str = "",
+        device_id: str,
         device_name: str = "",
         hostname: str = "",
         platform: str = "",
         plugin_version: str = "",
         model_name: str = "",
     ) -> bool:
-        """Upsert device row and return whether device is enabled."""
-        dev_id = (device_id or "").strip() or f"legacy_{(hostname or 'default').lower()}"
-        dname = (device_name or hostname or dev_id).strip()
         now_iso = utc_iso()
+        did = (device_id or "").strip() or f"legacy_{(hostname or 'default').lower()}"
+        dname = (device_name or hostname or did).strip()
         with self._lock:
             self._conn.execute(
                 """
@@ -426,21 +850,22 @@ class QuotaDatabase:
                 (now_iso, hostname, hostname, model_name, model_name, account_id),
             )
             existing = self._conn.execute(
-                "SELECT device_name, enabled FROM account_devices WHERE account_id = ? AND device_id = ?",
-                (account_id, dev_id),
+                "SELECT enabled FROM account_devices WHERE account_id = ? AND device_id = ?",
+                (account_id, did),
             ).fetchone()
             if existing is None:
                 self._conn.execute(
                     """
                     INSERT INTO account_devices(
                         device_id, account_id, device_name, hostname, platform,
-                        plugin_version, enabled, first_seen_at, last_seen_at, last_model
-                    ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+                        plugin_version, enabled, usage_json, first_seen_at, last_seen_at, last_model
+                    ) VALUES (?, ?, ?, ?, ?, ?, 1, '{}', ?, ?, ?)
                     """,
-                    (dev_id, account_id, dname, hostname, platform, plugin_version, now_iso, now_iso, model_name),
+                    (did, account_id, dname, hostname, platform, plugin_version, now_iso, now_iso, model_name),
                 )
                 enabled = True
             else:
+                enabled = bool(existing["enabled"])
                 self._conn.execute(
                     """
                     UPDATE account_devices
@@ -451,1155 +876,767 @@ class QuotaDatabase:
                         last_model = CASE WHEN ? != '' THEN ? ELSE last_model END
                     WHERE account_id = ? AND device_id = ?
                     """,
-                    (hostname, hostname, platform, platform, plugin_version, plugin_version, now_iso, model_name, model_name, account_id, dev_id),
+                    (hostname, hostname, platform, platform, plugin_version, plugin_version, now_iso, model_name, model_name, account_id, did),
                 )
-                enabled = bool(existing["enabled"])
             self._conn.commit()
             return enabled
 
-    def touch_account(self, account_id: str, hostname: str = "", model_name: str = "") -> None:
-        self.touch_device(account_id, hostname=hostname, model_name=model_name)
-
-    def apply_ls_snapshot(
+    def apply_google_sync(
         self,
-        account_row: dict[str, Any],
+        acc_row: dict[str, Any],
+        device_id: str,
         ls_snapshot: dict[str, Any] | None,
-        now: float | None = None,
+        *,
+        is_turn_sync: bool = False,
+        client_deltas: dict[str, Any] | None = None,
+        client_pre_ts: float = 0.0,
+        active_bucket: str = "",
+        now_sec: float | None = None,
     ) -> dict[str, Any]:
-        if not isinstance(ls_snapshot, dict):
-            return {"applied": False}
-        cur_now = time.time() if now is None else now
         with self._lock:
-            sub = self._get_setting("subscription") or {}
-            preview_sub = preview_sub_with_ls_bounds(sub, ls_snapshot, cur_now)
-            pool = self._compute_bucket_stats(preview_sub, cur_now, None)
-            tracked = {
-                bk: {
-                    "tracked5h": float(pool[bk]["session5h"].get("familyTrackedUnits", 0.0)),
-                    "tracked7d": float(pool[bk]["weekly7d"].get("familyTrackedUnits", 0.0)),
-                }
-                for bk in ("gemini", "claudeGpt")
-            }
-            res = apply_ls_snapshot_to_sub(
+            cur_now = time.time() if now_sec is None else float(now_sec)
+            now_iso = utc_iso(cur_now)
+            sub = self.get_subscription()
+            res = compute_google_sync_deltas(
                 sub,
                 ls_snapshot,
-                bool(account_row.get("is_admin")),
-                tracked,
+                acc_row["id"],
+                bool(acc_row["is_admin"]),
+                client_deltas=client_deltas,
+                client_pre_ts=client_pre_ts,
+                is_turn_sync=is_turn_sync,
+                active_bucket=active_bucket,
                 now_ts=cur_now,
             )
-            if res.get("applied"):
-                self._set_setting("subscription", sub)
-                self._conn.commit()
+            if not res["applied"]:
+                return res
+
+            reset_keys = {f"{bk}_{wk}" for bk, wk, _ in res["resetWindows"]}
+            for bk, wk, _ in res["resetWindows"]:
+                self._conn.execute("DELETE FROM quota_ledger WHERE bucket = ? AND window_key = ?", (bk, wk))
+                for dr in self._conn.execute("SELECT account_id, device_id, usage_json FROM account_devices").fetchall():
+                    u = _parse_json_safe(dr["usage_json"], {})
+                    if f"{bk}_{wk}" in u:
+                        del u[f"{bk}_{wk}"]
+                        self._conn.execute(
+                            "UPDATE account_devices SET usage_json = ? WHERE account_id = ? AND device_id = ?",
+                            (json.dumps(u, ensure_ascii=False), dr["account_id"], dr["device_id"]),
+                        )
+
+            dev_usage: dict[str, Any] | None = None
+            dev_dirty = False
+            if device_id:
+                drow = self._conn.execute(
+                    "SELECT usage_json FROM account_devices WHERE account_id = ? AND device_id = ?",
+                    (acc_row["id"], device_id),
+                ).fetchone()
+                if drow:
+                    dev_usage = _parse_json_safe(drow["usage_json"], {})
+
+            for item in res["deltas"]:
+                delta = float(item["deltaPlanPct"] or 0.0)
+                if delta <= 0.0:
+                    continue
+                bk = item["bucket"]
+                wk = item["window"]
+                prev_row = self._conn.execute(
+                    "SELECT spent_plan_pct FROM quota_ledger WHERE account_id = ? AND bucket = ? AND window_key = ?",
+                    (acc_row["id"], bk, wk),
+                ).fetchone()
+                prev_val = float(prev_row["spent_plan_pct"]) if (prev_row and f"{bk}_{wk}" not in reset_keys) else 0.0
+                next_val = _r4(prev_val + delta)
+                self._conn.execute(
+                    """
+                    INSERT INTO quota_ledger(account_id, bucket, window_key, spent_plan_pct, cycle_reset_iso, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(account_id, bucket, window_key) DO UPDATE SET
+                        spent_plan_pct=excluded.spent_plan_pct,
+                        cycle_reset_iso=excluded.cycle_reset_iso,
+                        updated_at=excluded.updated_at
+                    """,
+                    (acc_row["id"], bk, wk, next_val, item["resetIso"] or "", now_iso),
+                )
+                if dev_usage is not None:
+                    dk = f"{bk}_{wk}"
+                    prev_d = dev_usage.get(dk) if isinstance(dev_usage.get(dk), dict) else {}
+                    dev_usage[dk] = {
+                        "pct": _r4(float(prev_d.get("pct") or 0.0) + delta),
+                        "turns": int(prev_d.get("turns") or 0) + 1,
+                        "resetIso": item["resetIso"] or "",
+                    }
+                    dev_dirty = True
+
+            if dev_dirty and dev_usage is not None and device_id:
+                self._conn.execute(
+                    "UPDATE account_devices SET usage_json = ? WHERE account_id = ? AND device_id = ?",
+                    (json.dumps(dev_usage, ensure_ascii=False), acc_row["id"], device_id),
+                )
+
+            self._set_setting("subscription", sub)
+            self._conn.commit()
             return res
 
-    def _compute_bucket_stats(
-        self,
-        sub: dict[str, Any],
-        now: float,
-        account_row: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        """Compute family pool stats AND optionally personal account + per-device stats."""
-        out: dict[str, Any] = {}
-        for bucket in ("gemini", "claudeGpt"):
-            b_sub = sub.get(bucket) or {}
-            limit_5h = float(b_sub.get("limit5h") or 96.0)
-            limit_7d = float(b_sub.get("limit7d") or 320.0)
-            acc_reset_ts = float(
-                (account_row.get("reset_claude_ts") if bucket == "claudeGpt" else account_row.get("reset_gemini_ts"))
-                or 0.0
-            ) if account_row else 0.0
-
-            cutoff_fetch = now - (WINDOW_7D_SEC + 86400)
-            rows = self._conn.execute(
-                """
-                SELECT account_id, device_id, hostname, ts, model_label,
-                       input_tokens, cache_read_tokens, output_tokens, quota_units
-                FROM usage_events
-                WHERE bucket = ? AND ts >= ?
-                ORDER BY ts ASC
-                """,
-                (bucket, cutoff_fetch),
-            ).fetchall()
-
-            all_ts = [float(r["ts"]) for r in rows]
-            s5_start, s5_reset, s5_active = compute_cycle_bounds(
-                all_ts, b_sub.get("session5hStart"), WINDOW_5H_SEC, now, end_iso=b_sub.get("session5hEnd")
-            )
-            w7_start, w7_reset, w7_active = compute_cycle_bounds(
-                all_ts, b_sub.get("weekly7dStart"), WINDOW_7D_SEC, now, end_iso=b_sub.get("weekly7dEnd")
-            )
-
-            def _agg(
-                start_ts: float | None,
-                end_ts_limit: float | None,
-                limit_total: float,
-                share_pct: float,
-                bonus_units: float,
-                baseline_offset: float,
-                baseline_cycle_iso: str | None,
-                confidence: int,
-                sample_count: int,
-                live_rem_pct: float | None,
-                live_reset_iso: str | None,
-                live_updated_iso: str | None,
-                cycle_end_iso: str | None,
-                baseline_split: dict[str, Any] | None = None,
-                manual_override: dict[str, Any] | None = None,
-            ) -> dict[str, Any]:
-                cycle_iso = utc_iso(start_ts) if start_ts is not None else None
-                live_updated_ts = parse_iso_ts(live_updated_iso) if live_updated_iso else 0.0
-                live_reset_ts = parse_iso_ts(live_reset_iso) if live_reset_iso else 0.0
-                latest_ev_ts = float(rows[-1]["ts"]) if rows else 0.0
-                has_live_ls = False
-                if live_rem_pct is not None and live_updated_ts > 0.0:
-                    if live_reset_ts > 0.0:
-                        has_live_ls = (
-                            live_reset_ts > now
-                            and (start_ts is None or live_updated_ts >= start_ts - 60.0)
-                            and (not cycle_end_iso or live_reset_iso == cycle_end_iso)
-                        )
-                    else:
-                        has_live_ls = (now - live_updated_ts) <= 43200.0 and latest_ev_ts <= live_updated_ts + 2.0
-
-                split_active = False
-                if (
-                    isinstance(baseline_split, dict)
-                    and float(baseline_split.get("anchorTs") or 0.0) > 0.0
-                    and float(baseline_split.get("initialUsedPct") or 0.0) > 0.0
-                ):
-                    if baseline_split.get("cycleEndIso"):
-                        split_active = parse_iso_ts(baseline_split["cycleEndIso"]) > now and (
-                            not cycle_end_iso or cycle_end_iso == baseline_split["cycleEndIso"]
-                        )
-                    elif baseline_split.get("cycleStartIso"):
-                        split_active = cycle_iso == baseline_split["cycleStartIso"]
-                anchor_ts = float(baseline_split["anchorTs"]) if split_active else 0.0
-
-                fam_units = 0.0
-                conf_fam_units = 0.0
-                unconf_fam_units = 0.0
-                fam_uncached = 0
-                fam_cache = 0
-                fam_calls = 0
-                acc_units = 0.0
-                conf_acc_units = 0.0
-                unconf_acc_units = 0.0
-                acc_uncached = 0
-                acc_cache = 0
-                acc_calls = 0
-                post_manual_units = 0.0
-                manual_set_at = (
-                    float(manual_override.get("setAtTs") or 0.0)
-                    if (account_row and isinstance(manual_override, dict))
-                    else 0.0
-                )
-                by_model: dict[str, dict[str, Any]] = {}
-                by_dev: dict[str, dict[str, Any]] = {}
-
-                if start_ts is not None:
-                    for r in rows:
-                        ts_val = float(r["ts"])
-                        if ts_val < start_ts or ts_val > now:
-                            continue
-                        if end_ts_limit is not None and ts_val > end_ts_limit:
-                            continue
-                        if split_active and ts_val <= anchor_ts:
-                            continue
-                        u = float(r["quota_units"])
-                        uncached = int(r["input_tokens"]) + int(r["output_tokens"])
-                        cache = int(r["cache_read_tokens"])
-                        fam_units += u
-                        if split_active:
-                            if ts_val <= live_updated_ts:
-                                conf_fam_units += u
-                            else:
-                                unconf_fam_units += u
-                        fam_uncached += uncached
-                        fam_cache += cache
-                        fam_calls += 1
-                        if account_row and r["account_id"] == account_row["id"] and ts_val > acc_reset_ts:
-                            acc_units += u
-                            if manual_set_at > 0.0 and ts_val > manual_set_at:
-                                post_manual_units += u
-                            if split_active:
-                                if ts_val <= live_updated_ts:
-                                    conf_acc_units += u
-                                else:
-                                    unconf_acc_units += u
-                            acc_uncached += uncached
-                            acc_cache += cache
-                            acc_calls += 1
-                            ml = str(r["model_label"] or "Unknown")
-                            m = by_model.setdefault(
-                                ml, {"model": ml, "calls": 0, "tokens": 0, "uncachedTokens": 0, "cacheTokens": 0, "units": 0.0}
-                            )
-                            m["calls"] += 1
-                            m["tokens"] += uncached + cache
-                            m["uncachedTokens"] += uncached
-                            m["cacheTokens"] += cache
-                            m["units"] += u
-
-                            did = str(r["device_id"] or "") or f"legacy_{(r['hostname'] or 'default').lower()}"
-                            d = by_dev.setdefault(
-                                did, {"deviceId": did, "calls": 0, "uncachedTokens": 0, "cacheTokens": 0, "units": 0.0}
-                            )
-                            d["calls"] += 1
-                            d["uncachedTokens"] += uncached
-                            d["cacheTokens"] += cache
-                            d["units"] += u
-
-                personal_limit = max(0.001, (limit_total * (share_pct / 100.0)) + bonus_units)
-
-                if split_active:
-                    init_used_pct = float(baseline_split["initialUsedPct"])
-                    if not account_row:
-                        acc_init_share = 1.0
-                    elif acc_reset_ts > anchor_ts:
-                        acc_init_share = 0.0
-                    else:
-                        acc_init_share = float((baseline_split.get("accountShares") or {}).get(account_row["id"]) or 0.0)
-                    acc_init_plan_pct = init_used_pct * acc_init_share
-                    if has_live_ls:
-                        live_used_pct = max(0.0, 100.0 - float(live_rem_pct))
-                        quota_source = "google_ls"
-                        fam_pct = round(live_used_pct, 1)
-                        fam_rem_pct = max(0.0, round(float(live_rem_pct), 1))
-                        effective_fam_units = limit_total * (live_used_pct / 100.0)
-                        active_offset = round(effective_fam_units - fam_units, 3)
-                        live_delta_pct = max(0.0, live_used_pct - init_used_pct)
-                        if conf_fam_units > 0:
-                            if live_delta_pct > 0:
-                                conf_acc_plan_pct = live_delta_pct * (conf_acc_units / conf_fam_units)
-                            else:
-                                conf_acc_plan_pct = (conf_acc_units / limit_total) * 100.0 if limit_total > 0 else 0.0
-                        else:
-                            conf_acc_plan_pct = 0.0
-                        unconf_acc_plan_pct = (unconf_acc_units / limit_total) * 100.0 if limit_total > 0 else 0.0
-                        acc_delta_plan_pct = conf_acc_plan_pct + unconf_acc_plan_pct
-                        if fam_units > 0:
-                            if conf_fam_units > 0 and live_delta_pct > 0:
-                                scale_ratio = ((live_delta_pct / 100.0) * limit_total + unconf_fam_units) / fam_units
-                            else:
-                                scale_ratio = 1.0
-                        else:
-                            scale_ratio = 1.0
-                    else:
-                        quota_source = "token_tracker"
-                        fam_delta_pct = (fam_units / limit_total) * 100.0 if limit_total > 0 else 0.0
-                        total_used_pct = init_used_pct + fam_delta_pct
-                        effective_fam_units = limit_total * (total_used_pct / 100.0)
-                        active_offset = round(limit_total * (init_used_pct / 100.0), 3)
-                        fam_pct = round(total_used_pct, 1)
-                        fam_rem_pct = max(0.0, round(100.0 - fam_pct, 1))
-                        acc_delta_plan_pct = (acc_units / limit_total) * 100.0 if limit_total > 0 else 0.0
-                        scale_ratio = 1.0
-                    raw_acc_plan_pct = acc_init_plan_pct + acc_delta_plan_pct
-                    eff_acc_units = limit_total * (raw_acc_plan_pct / 100.0)
-                    plan_pct = round(raw_acc_plan_pct, 1) if account_row else fam_pct
-                    personal_pct = round((eff_acc_units / personal_limit) * 100.0, 1) if account_row else fam_pct
-                    out_used_units = round(eff_acc_units, 3)
-                elif has_live_ls:
-                    live_used_pct = max(0.0, 100.0 - float(live_rem_pct))
-                    real_fam_units = limit_total * (live_used_pct / 100.0)
-                    quota_source = "google_ls"
-                    fam_pct = round(live_used_pct, 1)
-                    fam_rem_pct = max(0.0, round(float(live_rem_pct), 1))
-                    effective_fam_units = real_fam_units
-                    active_offset = round(real_fam_units - fam_units, 3)
-                    if fam_units > 0.0:
-                        raw_acc_plan_pct = live_used_pct * (acc_units / fam_units)
-                        plan_pct = round(raw_acc_plan_pct, 1) if account_row else fam_pct
-                        eff_share_pct = min(100.0, share_pct + (bonus_units / max(0.001, limit_total)) * 100.0)
-                        personal_pct = round((raw_acc_plan_pct / max(0.1, eff_share_pct)) * 100.0, 1) if account_row else fam_pct
-                        scale_ratio = real_fam_units / fam_units
-                        out_used_units = round(limit_total * (raw_acc_plan_pct / 100.0), 3) if account_row else round(real_fam_units, 3)
-                    else:
-                        plan_pct = 0.0 if account_row else fam_pct
-                        personal_pct = 0.0 if account_row else fam_pct
-                        scale_ratio = 1.0
-                        out_used_units = 0.0 if account_row else round(real_fam_units, 3)
-                else:
-                    quota_source = "token_tracker"
-                    active_offset = float(baseline_offset or 0.0) if (cycle_iso and baseline_cycle_iso == cycle_iso) else 0.0
-                    effective_fam_units = max(0.0, fam_units + active_offset)
-                    fam_pct = round((effective_fam_units / limit_total) * 100.0, 1) if limit_total > 0 else 0.0
-                    fam_rem_pct = max(0.0, round(100.0 - fam_pct, 1))
-                    plan_pct = round((acc_units / limit_total) * 100.0, 1) if (account_row and limit_total > 0) else fam_pct
-                    personal_pct = round((acc_units / personal_limit) * 100.0, 1) if account_row else fam_pct
-                    scale_ratio = 1.0
-                    out_used_units = round(acc_units, 3)
-
-                if (
-                    account_row
-                    and isinstance(manual_override, dict)
-                    and manual_override.get("planPct") is not None
-                    and acc_reset_ts <= manual_set_at
-                ):
-                    ov_end_iso = str(manual_override.get("cycleEndIso") or "")
-                    ov_active = (not ov_end_iso) or (
-                        parse_iso_ts(ov_end_iso) > now and (not cycle_end_iso or cycle_end_iso == ov_end_iso)
-                    )
-                    if ov_active:
-                        delta_pct = (post_manual_units / limit_total) * 100.0 if limit_total > 0 else 0.0
-                        raw_manual_pct = max(0.0, float(manual_override["planPct"]) + delta_pct)
-                        eff_share_pct = min(100.0, share_pct + (bonus_units / max(0.001, limit_total)) * 100.0)
-                        plan_pct = round(raw_manual_pct, 1)
-                        personal_pct = round((raw_manual_pct / max(0.1, eff_share_pct)) * 100.0, 1)
-                        out_used_units = round(limit_total * (raw_manual_pct / 100.0), 3)
-
-                models_sorted = sorted(by_model.values(), key=lambda x: x["units"], reverse=True)
-                for m in models_sorted:
-                    m["units"] = round(m["units"], 3)
-
-                dev_stats: dict[str, dict[str, Any]] = {}
-                for did, ds in by_dev.items():
-                    du = ds["units"] * scale_ratio
-                    d_plan = round((du / limit_total) * 100.0, 1) if limit_total > 0 else 0.0
-                    d_pers = round((du / personal_limit) * 100.0, 1) if personal_limit > 0 else 0.0
-                    dev_stats[did] = {
-                        "deviceId": did,
-                        "calls": ds["calls"],
-                        "uncachedTokens": ds["uncachedTokens"],
-                        "cacheTokens": ds["cacheTokens"],
-                        "units": round(ds["units"], 3),
-                        "planPct": d_plan,
-                        "personalPct": d_pers,
-                    }
-
-                return {
-                    "familyUsedUnits": round(effective_fam_units, 3),
-                    "familyTrackedUnits": round(fam_units, 3),
-                    "baselineOffsetUnits": round(active_offset, 3),
-                    "confidence": int(confidence or 0),
-                    "sampleCount": int(sample_count or 0),
-                    "familyLimitUnits": round(limit_total, 3),
-                    "familyPct": min(999.9, fam_pct),
-                    "familyRemainingPct": fam_rem_pct,
-                    "familyTokens": fam_uncached + fam_cache,
-                    "uncachedFamilyTokens": fam_uncached,
-                    "cacheFamilyTokens": fam_cache,
-                    "familyCalls": fam_calls,
-                    "quotaSource": quota_source,
-                    "liveUpdatedAt": live_updated_iso if has_live_ls else None,
-                    "usedUnits": out_used_units,
-                    "personalLimitUnits": round(personal_limit, 3),
-                    "sharePct": round(share_pct, 1),
-                    "bonusUnits": round(bonus_units, 3),
-                    "personalPct": personal_pct,
-                    "personalRemainingPct": max(0.0, round(100.0 - personal_pct, 1)),
-                    "planPct": plan_pct,
-                    "tokens": acc_uncached + acc_cache,
-                    "uncachedTokens": acc_uncached,
-                    "cacheTokens": acc_cache,
-                    "calls": acc_calls,
-                    "byModel": models_sorted[:8],
-                    "byDevice": dev_stats,
-                }
-
-            if account_row:
-                if bucket == "gemini":
-                    sh5 = float(account_row["gemini_5h_pct"])
-                    sh7 = float(account_row["gemini_7d_pct"])
-                    b5 = float(account_row["bonus_gemini_5h"])
-                    b7 = float(account_row["bonus_gemini_7d"])
-                else:
-                    sh5 = float(account_row["claude_5h_pct"])
-                    sh7 = float(account_row["claude_7d_pct"])
-                    b5 = float(account_row["bonus_claude_5h"])
-                    b7 = float(account_row["bonus_claude_7d"])
-            else:
-                sh5 = sh7 = 100.0
-                b5 = b7 = 0.0
-
-            manual_ov_all = b_sub.get("manualAccountOverrides") or {}
-            manual_5h = (manual_ov_all.get("5h") or {}).get(account_row["id"]) if account_row else None
-            manual_7d = (manual_ov_all.get("7d") or {}).get(account_row["id"]) if account_row else None
-
-            d5 = _agg(
-                s5_start,
-                (s5_start + WINDOW_5H_SEC) if s5_start is not None else None,
-                limit_5h,
-                sh5,
-                b5,
-                float(b_sub.get("baselineOffset5h") or 0.0),
-                b_sub.get("baselineCycle5hStart"),
-                int(b_sub.get("confidence5h") or 0),
-                len(b_sub.get("samples5h") or []),
-                b_sub.get("live5hRemainingPct"),
-                b_sub.get("live5hResetIso"),
-                b_sub.get("live5hUpdatedAt"),
-                b_sub.get("session5hEnd"),
-                b_sub.get("baselineSplit5h"),
-                manual_5h,
-            )
-            d5["resetInSec"] = s5_reset
-            d5["active"] = s5_active
-            d5["cycleStartIso"] = utc_iso(s5_start) if s5_start else None
-            d5["pctPerUnit"] = float(b_sub.get("pctPerUnit5h") or 1.05)
-
-            d7 = _agg(
-                w7_start,
-                (w7_start + WINDOW_7D_SEC) if w7_start is not None else None,
-                limit_7d,
-                sh7,
-                b7,
-                float(b_sub.get("baselineOffset7d") or 0.0),
-                b_sub.get("baselineCycle7dStart"),
-                int(b_sub.get("confidence7d") or 0),
-                len(b_sub.get("samples7d") or []),
-                b_sub.get("live7dRemainingPct"),
-                b_sub.get("live7dResetIso"),
-                b_sub.get("live7dUpdatedAt"),
-                b_sub.get("weekly7dEnd"),
-                b_sub.get("baselineSplit7d"),
-                manual_7d,
-            )
-            d7["resetInSec"] = w7_reset
-            d7["active"] = w7_active
-            d7["cycleStartIso"] = utc_iso(w7_start) if w7_start else None
-            d7["pctPerUnit"] = float(b_sub.get("pctPerUnit7d") or 0.32)
-
-            out[bucket] = {
-                "label": "Claude / GPT" if bucket == "claudeGpt" else "Gemini",
-                "session5h": d5,
-                "weekly7d": d7,
-                "lastRealRemaining5h": b_sub.get("lastRealRemaining5h"),
-                "lastRealRemaining7d": b_sub.get("lastRealRemaining7d"),
-            }
-        return out
-
-    def build_account_status(self, account_row: dict[str, Any], now: float | None = None) -> dict[str, Any]:
-        cur_now = time.time() if now is None else now
+    def record_exhausted(self, account_id: str, bucket: str, model_name: str, device_id: str = "") -> None:
         with self._lock:
-            sub = self._get_setting("subscription") or {}
-            buckets = self._compute_bucket_stats(sub, cur_now, account_row)
-            dev_rows = self._conn.execute(
-                "SELECT * FROM account_devices WHERE account_id = ? ORDER BY last_seen_at DESC",
-                (account_row["id"],),
-            ).fetchall()
+            sub = self.get_subscription()
+            b = "claudeGpt" if bucket == "claudeGpt" else "gemini"
+            sub["lastExhaustedAlert"] = {"ts": utc_iso(), "accountId": account_id, "bucket": b, "rawModel": model_name}
+            self._set_setting("subscription", sub)
+            self._log_audit(account_id, "quota_exhausted", {"bucket": b, "modelName": model_name, "deviceId": device_id})
+            self._conn.commit()
 
-            devices_by_id: dict[str, dict[str, Any]] = {}
-            for dr in dev_rows:
-                did = str(dr["device_id"])
-                devices_by_id[did] = {
-                    "deviceId": did,
-                    "deviceName": str(dr["device_name"] or dr["hostname"] or did),
-                    "hostname": str(dr["hostname"] or ""),
-                    "platform": str(dr["platform"] or ""),
-                    "pluginVersion": str(dr["plugin_version"] or ""),
-                    "enabled": bool(dr["enabled"]),
-                    "firstSeenAt": dr["first_seen_at"],
-                    "lastSeenAt": dr["last_seen_at"],
-                    "lastModel": dr["last_model"],
-                    "gemini5h": {"units": 0.0, "planPct": 0.0, "personalPct": 0.0, "calls": 0, "uncachedTokens": 0},
-                    "gemini7d": {"units": 0.0, "planPct": 0.0, "personalPct": 0.0, "calls": 0, "uncachedTokens": 0},
-                    "claude5h": {"units": 0.0, "planPct": 0.0, "personalPct": 0.0, "calls": 0, "uncachedTokens": 0},
-                    "claude7d": {"units": 0.0, "planPct": 0.0, "personalPct": 0.0, "calls": 0, "uncachedTokens": 0},
-                }
-
-            for bkey, wkey, dst_key in (
-                ("gemini", "session5h", "gemini5h"),
-                ("gemini", "weekly7d", "gemini7d"),
-                ("claudeGpt", "session5h", "claude5h"),
-                ("claudeGpt", "weekly7d", "claude7d"),
-            ):
-                by_dev = buckets[bkey][wkey].pop("byDevice", {})
-                for did, st in by_dev.items():
-                    if did not in devices_by_id:
-                        devices_by_id[did] = {
-                            "deviceId": did,
-                            "deviceName": did,
-                            "hostname": "",
-                            "platform": "",
-                            "pluginVersion": "",
-                            "enabled": True,
-                            "firstSeenAt": None,
-                            "lastSeenAt": account_row.get("last_seen_at"),
-                            "lastModel": "",
-                            "gemini5h": {"units": 0.0, "planPct": 0.0, "personalPct": 0.0, "calls": 0, "uncachedTokens": 0},
-                            "gemini7d": {"units": 0.0, "planPct": 0.0, "personalPct": 0.0, "calls": 0, "uncachedTokens": 0},
-                            "claude5h": {"units": 0.0, "planPct": 0.0, "personalPct": 0.0, "calls": 0, "uncachedTokens": 0},
-                            "claude7d": {"units": 0.0, "planPct": 0.0, "personalPct": 0.0, "calls": 0, "uncachedTokens": 0},
-                        }
-                    devices_by_id[did][dst_key] = {
-                        "units": st["units"],
-                        "planPct": st["planPct"],
-                        "personalPct": st["personalPct"],
-                        "calls": st["calls"],
-                        "uncachedTokens": st["uncachedTokens"],
-                    }
-
-            devices_list = list(devices_by_id.values())
-            return {
-                "id": account_row["id"],
-                "displayName": account_row["display_name"],
-                "email": account_row["email"],
-                "tokenPreview": account_row["token_preview"],
-                "isAdmin": bool(account_row["is_admin"]),
-                "enabled": bool(account_row["enabled"]),
-                "enforcementMode": account_row["enforcement_mode"],
-                "warnPct1": float(account_row["warn_pct_1"]),
-                "warnPct2": float(account_row["warn_pct_2"]),
-                "blockHeavySubagents": bool(account_row["block_heavy_subagents"]),
-                "gemini5hPct": float(account_row["gemini_5h_pct"]),
-                "gemini7dPct": float(account_row["gemini_7d_pct"]),
-                "claude5hPct": float(account_row["claude_5h_pct"]),
-                "claude7dPct": float(account_row["claude_7d_pct"]),
-                "bonusGemini5h": float(account_row["bonus_gemini_5h"]),
-                "bonusGemini7d": float(account_row["bonus_gemini_7d"]),
-                "bonusClaude5h": float(account_row["bonus_claude_5h"]),
-                "bonusClaude7d": float(account_row["bonus_claude_7d"]),
-                "lastSeenAt": account_row["last_seen_at"],
-                "lastHostname": account_row["last_hostname"],
-                "lastModel": account_row["last_model"],
-                "createdAt": account_row["created_at"],
-                "deviceCount": len(devices_list),
-                "activeDeviceCount": sum(1 for d in devices_list if d.get("enabled", True)),
-                "devices": devices_list,
-                "gemini": buckets["gemini"],
-                "claudeGpt": buckets["claudeGpt"],
-                "subscription": {
-                    "plan": sub.get("plan", "ultra_5x"),
-                    "planLabel": sub.get("planLabel", "Google AI Ultra (5x)"),
-                    "calibrated": bool(sub.get("calibrated", False)),
-                    "autoCalibrateOnExhausted": bool(sub.get("autoCalibrateOnExhausted", True)),
-                    "lastCalibratedAt": sub.get("lastCalibratedAt"),
-                    "lastLsSyncAt": sub.get("lastLsSyncAt"),
-                    "primaryGoogleEmail": sub.get("primaryGoogleEmail"),
-                },
-            }
-
-    def build_admin_overview(self, now: float | None = None) -> dict[str, Any]:
-        cur_now = time.time() if now is None else now
+    def record_client_event(self, account_id: str, event_type: str, details: dict[str, Any]) -> None:
         with self._lock:
-            sub = self._get_setting("subscription") or {}
-            defaults = self._get_setting("defaults") or {}
-            auth = self._get_setting("auth") or {}
-            family_pool = self._compute_bucket_stats(sub, cur_now, None)
-            rows = self._conn.execute("SELECT * FROM accounts ORDER BY is_admin DESC, created_at ASC").fetchall()
-            accounts = [self.build_account_status(dict(r), cur_now) for r in rows]
+            self._log_audit(account_id, event_type, details)
+            self._conn.commit()
 
-            audit_rows = self._conn.execute(
-                "SELECT id, ts, account_id, event_type, details_json FROM audit_log ORDER BY id DESC LIMIT 50"
-            ).fetchall()
-            audit = []
-            for ar in audit_rows:
-                try:
-                    det = json.loads(ar["details_json"])
-                except Exception:
-                    det = {}
-                audit.append(
-                    {
-                        "id": ar["id"],
-                        "ts": ar["ts"],
-                        "accountId": ar["account_id"],
-                        "eventType": ar["event_type"],
-                        "details": det,
-                    }
-                )
-
-            return {
-                "generatedAt": utc_iso(cur_now),
-                "subscription": sub,
-                "defaults": defaults,
-                "hasAdminPin": bool(auth.get("hasPin", False)),
-                "familyPool": family_pool,
-                "accounts": accounts,
-                "auditLog": audit,
-            }
-
-    def create_account(self, data: dict[str, Any]) -> tuple[dict[str, Any], str]:
+    def create_account(self, body: dict[str, Any]) -> tuple[dict[str, Any], str]:
         with self._lock:
-            defaults = self._get_setting("defaults") or {}
-            display_name = str(data.get("displayName") or "").strip()
-            if not display_name:
-                raise ValueError("displayName is required")
+            display_name = str(body.get("displayName") or body.get("login") or "").strip()
+            login = _normalize_login(body.get("login") or display_name)
+            if not display_name or not login:
+                raise ValueError("Укажите имя и логин")
+            if not body.get("upsert"):
+                dup = self._conn.execute("SELECT 1 FROM accounts WHERE LOWER(login) = ?", (login,)).fetchone()
+                if dup:
+                    raise ValueError(f"Логин «{login}» уже занят")
+            cand_id = _slugify(str(body.get("id") or login))
+            if not body.get("upsert"):
+                base_id = cand_id
+                idx = 2
+                while self._conn.execute("SELECT 1 FROM accounts WHERE id = ?", (cand_id,)).fetchone():
+                    cand_id = f"{base_id}-{idx}"
+                    idx += 1
 
-            base_id = _slugify(str(data.get("id") or display_name))
-            cand_id = base_id
-            idx = 2
-            while self._conn.execute("SELECT 1 FROM accounts WHERE id = ?", (cand_id,)).fetchone():
-                cand_id = f"{base_id}-{idx}"
-                idx += 1
+            password = str(body.get("password") or "")
+            raw_token = str(body.get("accountToken") or "").strip()
+            salt, pw_hash = ("", "")
+            if password:
+                salt, pw_hash = _hash_secret(password)
+                raw_token = _derive_session_token(cand_id, salt, pw_hash)
+            elif not raw_token:
+                raw_token = "fqg_usr_" + secrets.token_hex(16)
 
-            raw_token = "fqg_usr_" + secrets.token_hex(16)
-            default_pct = float(defaults.get("defaultSharePct") or 50.0)
-            g5 = float(data.get("gemini5hPct", default_pct))
-            g7 = float(data.get("gemini7dPct", default_pct))
-            c5 = float(data.get("claude5hPct", default_pct))
-            c7 = float(data.get("claude7dPct", default_pct))
-            mode = str(data.get("enforcementMode") or defaults.get("defaultEnforcementMode") or "hard_block")
+            defs = self.get_defaults()
+            def_pct = float(defs.get("defaultSharePct") or 50.0)
+            clamp = lambda v: max(0.0, min(100.0, float(v)))
+            mode = str(body.get("enforcementMode") or defs.get("defaultEnforcementMode") or "hard_block")
             if mode not in ENFORCEMENT_MODES:
                 mode = "hard_block"
-
-            warn1 = float(data.get("warnPct1", defaults.get("warnPct1") or 80.0))
-            warn2 = float(data.get("warnPct2", defaults.get("warnPct2") or 95.0))
-            block_sub = 1 if data.get("blockHeavySubagents", defaults.get("blockHeavySubagents", True)) else 0
-            email = str(data.get("email") or "").strip()
-            is_admin = 1 if data.get("isAdmin") else 0
-            enabled = 1 if data.get("enabled", True) else 0
 
             self._conn.execute(
                 """
                 INSERT INTO accounts(
-                    id, display_name, email, token_hash, token_preview,
-                    is_admin, enabled, gemini_5h_pct, gemini_7d_pct,
-                    claude_5h_pct, claude_7d_pct, enforcement_mode,
-                    warn_pct_1, warn_pct_2, block_heavy_subagents, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    id, login, display_name, email, password_salt, password_hash,
+                    token_hash, token_preview, is_admin, enabled,
+                    gemini_5h_pct, gemini_7d_pct, claude_5h_pct, claude_7d_pct,
+                    enforcement_mode, warn_pct_1, warn_pct_2, block_heavy_subagents, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    login=excluded.login, display_name=excluded.display_name, email=excluded.email,
+                    password_salt=CASE WHEN excluded.password_salt != '' THEN excluded.password_salt ELSE accounts.password_salt END,
+                    password_hash=CASE WHEN excluded.password_hash != '' THEN excluded.password_hash ELSE accounts.password_hash END,
+                    token_hash=excluded.token_hash, token_preview=excluded.token_preview,
+                    enabled=excluded.enabled, gemini_5h_pct=excluded.gemini_5h_pct,
+                    gemini_7d_pct=excluded.gemini_7d_pct, claude_5h_pct=excluded.claude_5h_pct,
+                    claude_7d_pct=excluded.claude_7d_pct, enforcement_mode=excluded.enforcement_mode,
+                    warn_pct_1=excluded.warn_pct_1, warn_pct_2=excluded.warn_pct_2,
+                    block_heavy_subagents=excluded.block_heavy_subagents
                 """,
                 (
                     cand_id,
+                    login,
                     display_name,
-                    email,
-                    _hash_account_token(raw_token),
-                    raw_token[:12] + "...",
-                    is_admin,
-                    enabled,
-                    max(0.0, min(100.0, g5)),
-                    max(0.0, min(100.0, g7)),
-                    max(0.0, min(100.0, c5)),
-                    max(0.0, min(100.0, c7)),
+                    str(body.get("email") or "").strip(),
+                    salt,
+                    pw_hash,
+                    _sha256_hex(raw_token),
+                    f"login:{login}" if password else raw_token[:12] + "...",
+                    1 if body.get("isAdmin") else 0,
+                    1 if body.get("enabled", True) else 0,
+                    clamp(body.get("gemini5hPct", def_pct)),
+                    clamp(body.get("gemini7dPct", def_pct)),
+                    clamp(body.get("claude5hPct", def_pct)),
+                    clamp(body.get("claude7dPct", def_pct)),
                     mode,
-                    warn1,
-                    warn2,
-                    block_sub,
+                    float(body.get("warnPct1", defs.get("warnPct1", 80.0))),
+                    float(body.get("warnPct2", defs.get("warnPct2", 95.0))),
+                    1 if body.get("blockHeavySubagents", defs.get("blockHeavySubagents", True)) else 0,
                     utc_iso(),
                 ),
             )
-            self._log_audit(cand_id, "account_created", {"displayName": display_name, "sharePct": g5, "mode": mode})
+            self._log_audit(cand_id, "account_created", {"login": login, "displayName": display_name, "mode": mode})
             self._conn.commit()
             row = dict(self._conn.execute("SELECT * FROM accounts WHERE id = ?", (cand_id,)).fetchone())
             return self.build_account_status(row), raw_token
 
-    def update_account(self, account_id: str, data: dict[str, Any]) -> dict[str, Any]:
+    def update_account(self, acc_id: str, body: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
-            row = self._conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
+            row = self._conn.execute("SELECT * FROM accounts WHERE id = ?", (acc_id,)).fetchone()
             if not row:
                 raise KeyError("Account not found")
-
-            updates: dict[str, Any] = {}
-            if "displayName" in data and str(data["displayName"]).strip():
-                updates["display_name"] = str(data["displayName"]).strip()
-            if "email" in data:
-                updates["email"] = str(data["email"] or "").strip()
-            if "enabled" in data:
-                updates["enabled"] = 1 if data["enabled"] else 0
-            for js_k, col in (
+            updates: list[str] = []
+            vals: list[Any] = []
+            if "displayName" in body and str(body["displayName"] or "").strip():
+                updates.append("display_name = ?")
+                vals.append(str(body["displayName"]).strip())
+            eff_login = str(row["login"] or acc_id).lower()
+            if "login" in body and _normalize_login(body["login"]):
+                nl = _normalize_login(body["login"])
+                dup = self._conn.execute("SELECT 1 FROM accounts WHERE LOWER(login) = ? AND id != ?", (nl, acc_id)).fetchone()
+                if dup:
+                    raise ValueError(f"Логин «{nl}» уже занят")
+                eff_login = nl
+                updates.append("login = ?")
+                vals.append(nl)
+                if row["password_hash"]:
+                    updates.append("token_preview = ?")
+                    vals.append(f"login:{nl}")
+            if "password" in body and str(body.get("password") or ""):
+                pw = str(body["password"])
+                if len(pw) < 4:
+                    raise ValueError("Пароль должен быть минимум 4 символа")
+                salt, pw_hash = _hash_secret(pw)
+                ses_tok = _derive_session_token(acc_id, salt, pw_hash)
+                updates.extend(["password_salt = ?", "password_hash = ?", "token_hash = ?", "token_preview = ?"])
+                vals.extend([salt, pw_hash, _sha256_hex(ses_tok), f"login:{eff_login}"])
+            if "email" in body:
+                updates.append("email = ?")
+                vals.append(str(body["email"] or "").strip())
+            if "enabled" in body:
+                updates.append("enabled = ?")
+                vals.append(1 if body["enabled"] else 0)
+            for jk, col in (
                 ("gemini5hPct", "gemini_5h_pct"),
                 ("gemini7dPct", "gemini_7d_pct"),
                 ("claude5hPct", "claude_5h_pct"),
                 ("claude7dPct", "claude_7d_pct"),
             ):
-                if js_k in data:
-                    updates[col] = max(0.0, min(100.0, float(data[js_k])))
-            if "enforcementMode" in data and data["enforcementMode"] in ENFORCEMENT_MODES:
-                updates["enforcement_mode"] = data["enforcementMode"]
-            if "warnPct1" in data:
-                updates["warn_pct_1"] = max(1.0, min(99.0, float(data["warnPct1"])))
-            if "warnPct2" in data:
-                updates["warn_pct_2"] = max(1.0, min(99.0, float(data["warnPct2"])))
-            if "blockHeavySubagents" in data:
-                updates["block_heavy_subagents"] = 1 if data["blockHeavySubagents"] else 0
-            for js_k, col in (
-                ("bonusGemini5h", "bonus_gemini_5h"),
-                ("bonusGemini7d", "bonus_gemini_7d"),
-                ("bonusClaude5h", "bonus_claude_5h"),
-                ("bonusClaude7d", "bonus_claude_7d"),
-            ):
-                if js_k in data:
-                    updates[col] = max(0.0, float(data[js_k]))
-
+                if jk in body:
+                    updates.append(f"{col} = ?")
+                    vals.append(max(0.0, min(100.0, float(body[jk]))))
+            if "enforcementMode" in body and body["enforcementMode"] in ENFORCEMENT_MODES:
+                updates.append("enforcement_mode = ?")
+                vals.append(body["enforcementMode"])
+            if "warnPct1" in body:
+                updates.append("warn_pct_1 = ?")
+                vals.append(max(1.0, min(99.0, float(body["warnPct1"]))))
+            if "warnPct2" in body:
+                updates.append("warn_pct_2 = ?")
+                vals.append(max(1.0, min(99.0, float(body["warnPct2"]))))
+            if "blockHeavySubagents" in body:
+                updates.append("block_heavy_subagents = ?")
+                vals.append(1 if body["blockHeavySubagents"] else 0)
             if updates:
-                set_clause = ", ".join(f"{k} = ?" for k in updates)
-                vals = list(updates.values()) + [account_id]
-                self._conn.execute(f"UPDATE accounts SET {set_clause} WHERE id = ?", vals)
-                self._log_audit(account_id, "admin_update", {"fields": list(updates.keys())})
+                vals.append(acc_id)
+                self._conn.execute(f"UPDATE accounts SET {', '.join(updates)} WHERE id = ?", vals)
+                self._log_audit(acc_id, "admin_update", {"fields": [u.split(" ")[0] for u in updates]})
                 self._conn.commit()
+            fresh = dict(self._conn.execute("SELECT * FROM accounts WHERE id = ?", (acc_id,)).fetchone())
+            return self.build_account_status(fresh)
 
-            new_row = dict(self._conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone())
-            return self.build_account_status(new_row)
-
-    def rotate_account_token(self, account_id: str) -> tuple[dict[str, Any], str]:
+    def delete_account(self, acc_id: str) -> None:
         with self._lock:
-            row = self._conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
+            row = self._conn.execute("SELECT * FROM accounts WHERE id = ?", (acc_id,)).fetchone()
+            if not row:
+                raise KeyError("Account not found")
+            if row["is_admin"]:
+                raise ValueError("Нельзя удалить администратора")
+            self._conn.execute("DELETE FROM accounts WHERE id = ?", (acc_id,))
+            self._log_audit(acc_id, "account_deleted", {"displayName": row["display_name"]})
+            self._conn.commit()
+
+    def rotate_account_token(self, acc_id: str) -> tuple[dict[str, Any], str]:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM accounts WHERE id = ?", (acc_id,)).fetchone()
             if not row:
                 raise KeyError("Account not found")
             new_tok = "fqg_usr_" + secrets.token_hex(16)
             self._conn.execute(
                 "UPDATE accounts SET token_hash = ?, token_preview = ? WHERE id = ?",
-                (_hash_account_token(new_tok), new_tok[:12] + "...", account_id),
+                (_sha256_hex(new_tok), new_tok[:12] + "...", acc_id),
             )
-            self._log_audit(account_id, "token_rotated", {})
+            self._log_audit(acc_id, "token_rotated", {})
             self._conn.commit()
-            new_row = dict(self._conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone())
-            return self.build_account_status(new_row), new_tok
+            fresh = dict(self._conn.execute("SELECT * FROM accounts WHERE id = ?", (acc_id,)).fetchone())
+            return self.build_account_status(fresh), new_tok
 
-    def reset_account_usage(self, account_id: str, bucket: str = "both") -> dict[str, Any]:
-        """Reset personal usage counters for one account without corrupting family pool totals."""
-        now_ts = time.time()
+    def reset_account_usage(self, acc_id: str, bucket: str = "both") -> dict[str, Any]:
         with self._lock:
-            row = self._conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
+            row = self._conn.execute("SELECT * FROM accounts WHERE id = ?", (acc_id,)).fetchone()
             if not row:
                 raise KeyError("Account not found")
-            if bucket == "gemini":
-                self._conn.execute("UPDATE accounts SET reset_gemini_ts = ? WHERE id = ?", (now_ts, account_id))
-            elif bucket == "claudeGpt":
-                self._conn.execute("UPDATE accounts SET reset_claude_ts = ? WHERE id = ?", (now_ts, account_id))
-            else:
-                self._conn.execute(
-                    "UPDATE accounts SET reset_gemini_ts = ?, reset_claude_ts = ? WHERE id = ?",
-                    (now_ts, now_ts, account_id),
-                )
-            sub_reset = self._get_setting("subscription") or {}
-            reset_buckets = ["gemini"] if bucket == "gemini" else (["claudeGpt"] if bucket == "claudeGpt" else ["gemini", "claudeGpt"])
-            touched = False
+            sub = self.get_subscription()
+            reset_buckets = ("gemini",) if bucket == "gemini" else (("claudeGpt",) if bucket == "claudeGpt" else BUCKETS)
             for bk in reset_buckets:
-                ov = (sub_reset.get(bk) or {}).get("manualAccountOverrides")
-                if isinstance(ov, dict):
-                    for wk in ("5h", "7d"):
-                        if isinstance(ov.get(wk), dict) and account_id in ov[wk]:
-                            del ov[wk][account_id]
-                            touched = True
-            if touched:
-                self._set_setting("subscription", sub_reset)
-            self._log_audit(account_id, "usage_reset", {"bucket": bucket})
+                for wk in WINDOWS:
+                    lr = self._conn.execute(
+                        "SELECT spent_plan_pct FROM quota_ledger WHERE account_id = ? AND bucket = ? AND window_key = ?",
+                        (acc_id, bk, wk),
+                    ).fetchone()
+                    if lr and float(lr["spent_plan_pct"]) > 0:
+                        base_k = "initialBaseline5hPct" if wk == "5h" else "initialBaseline7dPct"
+                        sub[bk][base_k] = _r4(float(sub[bk].get(base_k) or 0.0) + float(lr["spent_plan_pct"]))
+                    self._conn.execute(
+                        "DELETE FROM quota_ledger WHERE account_id = ? AND bucket = ? AND window_key = ?",
+                        (acc_id, bk, wk),
+                    )
+            for dr in self._conn.execute("SELECT device_id, usage_json FROM account_devices WHERE account_id = ?", (acc_id,)).fetchall():
+                u = _parse_json_safe(dr["usage_json"], {})
+                changed = False
+                for bk in reset_buckets:
+                    for wk in WINDOWS:
+                        if f"{bk}_{wk}" in u:
+                            del u[f"{bk}_{wk}"]
+                            changed = True
+                if changed:
+                    self._conn.execute(
+                        "UPDATE account_devices SET usage_json = ? WHERE account_id = ? AND device_id = ?",
+                        (json.dumps(u, ensure_ascii=False), acc_id, dr["device_id"]),
+                    )
+            self._set_setting("subscription", sub)
+            self._log_audit(acc_id, "usage_reset", {"bucket": bucket})
             self._conn.commit()
-            new_row = dict(self._conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone())
-            return self.build_account_status(new_row)
+            return self.build_account_status(dict(row))
 
-    def set_account_usage(self, account_id: str, data: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
-        """Manually set account spent % (of total plan) with proportional pool rebalance across others."""
-        now_ts = time.time()
-        rebalance = data.get("rebalance") is not False
+    def set_account_usage(self, acc_id: str, body: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
         with self._lock:
-            row = self._conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
+            row = self._conn.execute("SELECT * FROM accounts WHERE id = ?", (acc_id,)).fetchone()
             if not row:
                 raise KeyError("Account not found")
-            overview_before = self.build_admin_overview() if rebalance else None
-            sub = self._get_setting("subscription") or {}
-            fields = [
-                ("gemini5hPlanPct", "gemini", "5h", "session5h", "session5hEnd", "gemini5hPct"),
-                ("gemini7dPlanPct", "gemini", "7d", "weekly7d", "weekly7dEnd", "gemini7dPct"),
-                ("claude5hPlanPct", "claudeGpt", "5h", "session5h", "session5hEnd", "claude5hPct"),
-                ("claude7dPlanPct", "claudeGpt", "7d", "weekly7d", "weekly7dEnd", "claude7dPct"),
-            ]
+            rebalance = body.get("rebalance", True) is not False
+            sub = self.get_subscription()
+            now_iso = utc_iso()
+            fields = (
+                ("gemini5hPlanPct", "gemini", "5h", "gemini_5h_pct"),
+                ("gemini7dPlanPct", "gemini", "7d", "gemini_7d_pct"),
+                ("claude5hPlanPct", "claudeGpt", "5h", "claude_5h_pct"),
+                ("claude7dPlanPct", "claudeGpt", "7d", "claude_7d_pct"),
+            )
             applied: dict[str, Any] = {}
             rebalanced: dict[str, Any] = {}
-            for key, bk, wk, win_prop, end_key, share_prop in fields:
-                if key not in data:
-                    continue
-                raw_val = data[key]
-                sub.setdefault(bk, {}).setdefault("manualAccountOverrides", {}).setdefault(wk, {})
-                if raw_val is None or raw_val == "":
-                    sub[bk]["manualAccountOverrides"][wk].pop(account_id, None)
-                    applied[key] = None
-                else:
-                    num = float(raw_val)
-                    if num < 0.0 or num > 100.0:
-                        raise ValueError(f"Invalid {key}: must be 0..100")
-                    target_pct = round(num, 1)
-                    cycle_end_iso = sub[bk].get(end_key)
-                    sub[bk]["manualAccountOverrides"][wk][account_id] = {
-                        "planPct": target_pct,
-                        "setAtTs": now_ts,
-                        "cycleEndIso": cycle_end_iso,
-                    }
-                    applied[key] = target_pct
+            all_accs = [dict(r) for r in self._conn.execute("SELECT * FROM accounts WHERE enabled = 1").fetchall()]
 
-                    if rebalance and overview_before:
-                        pool_used = float(((overview_before.get("familyPool") or {}).get(bk) or {}).get(win_prop, {}).get("familyPct") or 0.0)
-                        others = [a for a in (overview_before.get("accounts") or []) if a.get("id") != account_id and a.get("enabled")]
-                        if others and pool_used > 0.0:
-                            rem_pool = max(0.0, round(pool_used - target_pct, 1))
-                            other_used = [float(((a.get(bk) or {}).get(win_prop) or {}).get("planPct") or 0.0) for a in others]
-                            sum_used = sum(other_used)
-                            other_shares = [max(0.1, float(a.get(share_prop) or 50.0)) for a in others]
-                            sum_shares = sum(other_shares)
-                            allocated = 0.0
-                            for idx, o in enumerate(others):
-                                if idx == len(others) - 1:
-                                    o_pct = max(0.0, round(rem_pool - allocated, 1))
-                                else:
-                                    w = (other_used[idx] / sum_used) if sum_used > 0.0 else (other_shares[idx] / sum_shares)
-                                    o_pct = max(0.0, round(rem_pool * w, 1))
-                                    allocated = round(allocated + o_pct, 1)
-                                sub[bk]["manualAccountOverrides"][wk][o["id"]] = {
-                                    "planPct": o_pct,
-                                    "setAtTs": now_ts,
-                                    "cycleEndIso": cycle_end_iso,
-                                }
-                                rebalanced[f"{o['id']}.{key}"] = o_pct
+            for key, bk, wk, share_col in fields:
+                if key not in body:
+                    continue
+                raw_val = body[key]
+                b_sub = sub.get(bk) or {}
+                rst_iso = clean_reset_iso(b_sub.get("live5hResetIso" if wk == "5h" else "live7dResetIso"))
+                rem_raw = b_sub.get("live5hRemainingPct" if wk == "5h" else "live7dRemainingPct")
+                base_k = "initialBaseline5hPct" if wk == "5h" else "initialBaseline7dPct"
+
+                if raw_val is None or raw_val == "":
+                    self._conn.execute(
+                        "DELETE FROM quota_ledger WHERE account_id = ? AND bucket = ? AND window_key = ?",
+                        (acc_id, bk, wk),
+                    )
+                    applied[key] = None
+                    continue
+                target = float(raw_val)
+                if not (0.0 <= target <= 100.0):
+                    raise ValueError(f"Invalid {key}: must be 0..100")
+                target_r = _r1(target)
+                self._conn.execute(
+                    """
+                    INSERT INTO quota_ledger(account_id, bucket, window_key, spent_plan_pct, cycle_reset_iso, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(account_id, bucket, window_key) DO UPDATE SET
+                        spent_plan_pct=excluded.spent_plan_pct, cycle_reset_iso=excluded.cycle_reset_iso, updated_at=excluded.updated_at
+                    """,
+                    (acc_id, bk, wk, target_r, rst_iso, now_iso),
+                )
+                applied[key] = target_r
+
+                if rebalance:
+                    google_used = max(0.0, 100.0 - float(rem_raw)) if rem_raw is not None else 0.0
+                    others = [a for a in all_accs if a["id"] != acc_id]
+                    if others and google_used > 0.0:
+                        rem_pool = max(0.0, _r1(google_used - target_r))
+                        prev_w = []
+                        for o in others:
+                            lr = self._conn.execute(
+                                "SELECT spent_plan_pct FROM quota_ledger WHERE account_id = ? AND bucket = ? AND window_key = ?",
+                                (o["id"], bk, wk),
+                            ).fetchone()
+                            prev_w.append(float(lr["spent_plan_pct"]) if lr else 0.0)
+                        sum_prev = sum(prev_w)
+                        sh_w = [max(0.1, float(o[share_col] or 50.0)) for o in others]
+                        sum_sh = sum(sh_w)
+                        alloc = 0.0
+                        for idx, o in enumerate(others):
+                            if idx == len(others) - 1:
+                                o_pct = max(0.0, _r1(rem_pool - alloc))
+                            else:
+                                w = (prev_w[idx] / sum_prev) if sum_prev > 0 else (sh_w[idx] / sum_sh)
+                                o_pct = max(0.0, _r1(rem_pool * w))
+                                alloc = _r1(alloc + o_pct)
+                            self._conn.execute(
+                                """
+                                INSERT INTO quota_ledger(account_id, bucket, window_key, spent_plan_pct, cycle_reset_iso, updated_at)
+                                VALUES (?, ?, ?, ?, ?, ?)
+                                ON CONFLICT(account_id, bucket, window_key) DO UPDATE SET
+                                    spent_plan_pct=excluded.spent_plan_pct, cycle_reset_iso=excluded.cycle_reset_iso, updated_at=excluded.updated_at
+                                """,
+                                (o["id"], bk, wk, o_pct, rst_iso, now_iso),
+                            )
+                            rebalanced[f"{o['id']}.{key}"] = o_pct
+                        sub[bk][base_k] = 0.0
 
             self._set_setting("subscription", sub)
-            self._log_audit(account_id, "usage_manual_set", {"applied": applied, "rebalanced": rebalanced})
+            self._log_audit(acc_id, "usage_manual_set", {"applied": applied, "rebalanced": rebalanced})
             self._conn.commit()
-            new_row = dict(self._conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone())
-            return self.build_account_status(new_row), applied, rebalanced
+            return self.build_account_status(dict(row)), applied, rebalanced
 
-    def update_device(self, account_id: str, device_id: str, data: dict[str, Any]) -> dict[str, Any]:
+    def update_device(self, acc_id: str, dev_id: str, body: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM account_devices WHERE account_id = ? AND device_id = ?",
-                (account_id, device_id),
-            ).fetchone()
-            if not row:
+            dr = self._conn.execute("SELECT * FROM account_devices WHERE account_id = ? AND device_id = ?", (acc_id, dev_id)).fetchone()
+            if not dr:
                 raise KeyError("Device not found")
-            updates: dict[str, Any] = {}
-            if "deviceName" in data and str(data["deviceName"]).strip():
-                updates["device_name"] = str(data["deviceName"]).strip()
-            if "enabled" in data:
-                updates["enabled"] = 1 if data["enabled"] else 0
+            updates: list[str] = []
+            vals: list[Any] = []
+            if "deviceName" in body and str(body["deviceName"] or "").strip():
+                updates.append("device_name = ?")
+                vals.append(str(body["deviceName"]).strip())
+            if "enabled" in body:
+                updates.append("enabled = ?")
+                vals.append(1 if body["enabled"] else 0)
             if updates:
-                set_clause = ", ".join(f"{k} = ?" for k in updates)
-                vals = list(updates.values()) + [account_id, device_id]
-                self._conn.execute(
-                    f"UPDATE account_devices SET {set_clause} WHERE account_id = ? AND device_id = ?",
-                    vals,
-                )
-                self._log_audit(account_id, "device_updated", {"deviceId": device_id, **updates})
+                vals.extend([acc_id, dev_id])
+                self._conn.execute(f"UPDATE account_devices SET {', '.join(updates)} WHERE account_id = ? AND device_id = ?", vals)
+                self._log_audit(acc_id, "device_updated", {"deviceId": dev_id})
                 self._conn.commit()
-            acc_row = dict(self._conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone())
-            return self.build_account_status(acc_row)
+            acc = dict(self._conn.execute("SELECT * FROM accounts WHERE id = ?", (acc_id,)).fetchone())
+            return self.build_account_status(acc)
 
-    def delete_device(self, account_id: str, device_id: str) -> dict[str, Any]:
+    def delete_device(self, acc_id: str, dev_id: str) -> dict[str, Any]:
         with self._lock:
-            cur = self._conn.execute(
-                "DELETE FROM account_devices WHERE account_id = ? AND device_id = ?",
-                (account_id, device_id),
-            )
+            cur = self._conn.execute("DELETE FROM account_devices WHERE account_id = ? AND device_id = ?", (acc_id, dev_id))
             if cur.rowcount == 0:
                 raise KeyError("Device not found")
-            self._log_audit(account_id, "device_deleted", {"deviceId": device_id})
+            self._log_audit(acc_id, "device_deleted", {"deviceId": dev_id})
             self._conn.commit()
-            acc_row = dict(self._conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone())
-            return self.build_account_status(acc_row)
+            acc = dict(self._conn.execute("SELECT * FROM accounts WHERE id = ?", (acc_id,)).fetchone())
+            return self.build_account_status(acc)
 
-    def delete_account(self, account_id: str) -> None:
+    def update_subscription(self, body: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
-            row = self._conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
-            if not row:
-                raise KeyError("Account not found")
-            if row["is_admin"]:
-                raise ValueError("Cannot delete admin account")
-            self._conn.execute("DELETE FROM accounts WHERE id = ?", (account_id,))
-            self._log_audit(account_id, "account_deleted", {"displayName": row["display_name"]})
-            self._conn.commit()
-
-    def update_subscription(self, data: dict[str, Any]) -> dict[str, Any]:
-        with self._lock:
-            sub = self._get_setting("subscription") or {}
-            defaults = self._get_setting("defaults") or {}
-            auth = self._get_setting("auth") or {}
-
-            plan = data.get("plan")
-            if isinstance(plan, str) and plan in SUBSCRIPTION_PRESETS:
-                preset = SUBSCRIPTION_PRESETS[plan]
-                sub["plan"] = plan
-                sub["planLabel"] = preset["label"]
-                if plan != "custom":
-                    for bk in ("gemini", "claudeGpt"):
-                        b = sub.setdefault(bk, {})
-                        b["limit5h"] = preset["limit5h"]
-                        b["limit7d"] = preset["limit7d"]
-                        for k in (
-                            "baselineOffset5h", "baselineCycle5hStart", "baselineOffset7d", "baselineCycle7dStart",
-                            "lastObs5h", "lastObs7d", "samples5h", "samples7d", "confidence5h", "confidence7d",
-                        ):
-                            b.pop(k, None)
-                    sub["calibrated"] = False
-
-            for bk in ("gemini", "claudeGpt"):
-                b_in = data.get(bk)
-                if isinstance(b_in, dict):
-                    b = sub.setdefault(bk, {})
-                    if "limit5h" in b_in and float(b_in["limit5h"]) > 0:
-                        b["limit5h"] = round(float(b_in["limit5h"]), 3)
-                        b.pop("samples5h", None)
-                        b.pop("lastObs5h", None)
-                        sub["plan"] = "custom"
-                        sub["planLabel"] = SUBSCRIPTION_PRESETS["custom"]["label"]
-                    if "limit7d" in b_in and float(b_in["limit7d"]) > 0:
-                        b["limit7d"] = round(float(b_in["limit7d"]), 3)
-                        b.pop("samples7d", None)
-                        b.pop("lastObs7d", None)
-                        sub["plan"] = "custom"
-                        sub["planLabel"] = SUBSCRIPTION_PRESETS["custom"]["label"]
-
-            if "primaryGoogleEmail" in data:
-                sub["primaryGoogleEmail"] = str(data["primaryGoogleEmail"] or "").strip().lower()
-
-            if isinstance(data.get("defaults"), dict):
-                din = data["defaults"]
-                if "defaultSharePct" in din:
-                    defaults["defaultSharePct"] = max(1.0, min(100.0, float(din["defaultSharePct"])))
-                if "defaultEnforcementMode" in din and din["defaultEnforcementMode"] in ENFORCEMENT_MODES:
-                    defaults["defaultEnforcementMode"] = din["defaultEnforcementMode"]
-                if "offlineBehavior" in din and din["offlineBehavior"] in ("use_cache", "fail_closed", "fail_open"):
-                    defaults["offlineBehavior"] = din["offlineBehavior"]
+            sub = self.get_subscription()
+            defaults = self.get_defaults()
+            if isinstance(body.get("plan"), str) and body["plan"] in SUBSCRIPTION_PRESETS:
+                sub["plan"] = body["plan"]
+                sub["planLabel"] = SUBSCRIPTION_PRESETS[body["plan"]]["label"]
+            if "primaryGoogleEmail" in body:
+                sub["primaryGoogleEmail"] = str(body.get("primaryGoogleEmail") or "").strip().lower()
+            if "autoCalibrateOnExhausted" in body:
+                sub["autoCalibrateOnExhausted"] = bool(body["autoCalibrateOnExhausted"])
+            if isinstance(body.get("defaults"), dict):
+                d = body["defaults"]
+                if "defaultSharePct" in d:
+                    defaults["defaultSharePct"] = max(1.0, min(100.0, float(d["defaultSharePct"])))
+                if d.get("defaultEnforcementMode") in ENFORCEMENT_MODES:
+                    defaults["defaultEnforcementMode"] = d["defaultEnforcementMode"]
+                if d.get("offlineBehavior") in ("use_cache", "fail_closed", "fail_open"):
+                    defaults["offlineBehavior"] = d["offlineBehavior"]
                 self._set_setting("defaults", defaults)
-
-            if "newAdminPin" in data:
-                pin_val = str(data["newAdminPin"] or "").strip()
-                if pin_val:
-                    ps, ph = _hash_secret(pin_val)
-                    auth["adminPinSalt"] = ps
-                    auth["adminPinHash"] = ph
-                    auth["hasPin"] = True
-                else:
-                    auth["adminPinSalt"] = ""
-                    auth["adminPinHash"] = ""
-                    auth["hasPin"] = False
-                self._set_setting("auth", auth)
-
-            if "autoCalibrateOnExhausted" in data:
-                sub["autoCalibrateOnExhausted"] = bool(data["autoCalibrateOnExhausted"])
-
             self._set_setting("subscription", sub)
-            self._log_audit("admin", "subscription_updated", {"plan": sub.get("plan")})
+            self._log_audit("admin", "subscription_updated", {"plan": sub["plan"]})
             self._conn.commit()
             return sub
 
-    def calibrate_subscription(self, data: dict[str, Any], now: float | None = None) -> dict[str, Any]:
-        cur_now = time.time() if now is None else now
+    def update_cluster(self, body: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
-            sub = self._get_setting("subscription") or {}
+            cl = self.get_cluster()
+            if "backupServerUrl" in body:
+                cl["backupServerUrl"] = str(body.get("backupServerUrl") or "").strip().rstrip("/")
+            if "backupSyncSecret" in body and str(body.get("backupSyncSecret") or "").strip():
+                cl["backupSyncSecret"] = str(body["backupSyncSecret"]).strip()
+            if "redirectServerUrl" in body:
+                cl["redirectServerUrl"] = str(body.get("redirectServerUrl") or "").strip().rstrip("/")
+            self._set_setting("cluster", cl)
+            self._log_audit("admin", "cluster_updated", {"backupServerUrl": cl["backupServerUrl"], "redirectServerUrl": cl["redirectServerUrl"]})
+            self._conn.commit()
+            return cl
 
-            if data.get("resetCalibration"):
-                plan = sub.get("plan") if sub.get("plan") in SUBSCRIPTION_PRESETS and sub.get("plan") != "custom" else "ultra_5x"
-                preset = SUBSCRIPTION_PRESETS[plan]
-                for bk in ("gemini", "claudeGpt"):
-                    b = sub.setdefault(bk, {})
-                    b["limit5h"] = preset["limit5h"]
-                    b["limit7d"] = preset["limit7d"]
-                    for k in (
-                        "baselineOffset5h", "baselineCycle5hStart", "baselineOffset7d", "baselineCycle7dStart",
-                        "lastObs5h", "lastObs7d", "samples5h", "samples7d", "confidence5h", "confidence7d",
-                        "lastRealRemaining5h", "lastRealRemaining7d",
-                        "live5hRemainingPct", "live5hResetIso", "live5hUpdatedAt",
-                        "live7dRemainingPct", "live7dResetIso", "live7dUpdatedAt",
-                        "session5hEnd", "weekly7dEnd", "baselineSplit5h", "baselineSplit7d",
-                        "pctPerUnit5h", "pctPerUnit7d",
-                    ):
-                        b.pop(k, None)
-                sub["calibrated"] = False
-                sub["lastCalibratedAt"] = None
-                sub["lastExhaustedAlert"] = None
-                self._set_setting("subscription", sub)
-                self._log_audit("admin", "calibrate_reset", {"plan": plan})
+    def calibrate_subscription(self, body: dict[str, Any]) -> dict[str, Any]:
+        now_sec = time.time()
+        with self._lock:
+            if body.get("resetCalibration"):
+                sub = self.get_subscription()
+                fresh = default_subscription()
+                fresh["plan"] = sub.get("plan", "ultra_5x")
+                fresh["planLabel"] = sub.get("planLabel", "Google AI Ultra (5x)")
+                self._conn.execute("DELETE FROM quota_ledger")
+                self._set_setting("subscription", fresh)
+                self._log_audit("admin", "calibrate_reset", {})
                 self._conn.commit()
-                return sub
+                return fresh
 
-            if isinstance(data.get("lsSnapshot"), dict):
-                preview_sub = preview_sub_with_ls_bounds(sub, data["lsSnapshot"], cur_now)
-                pool = self._compute_bucket_stats(preview_sub, cur_now, None)
-                tracked = {
-                    bk: {
-                        "tracked5h": float(pool[bk]["session5h"].get("familyTrackedUnits", 0.0)),
-                        "tracked7d": float(pool[bk]["weekly7d"].get("familyTrackedUnits", 0.0)),
-                    }
-                    for bk in ("gemini", "claudeGpt")
-                }
-                ls_res = apply_ls_snapshot_to_sub(sub, data["lsSnapshot"], True, tracked, now_ts=cur_now)
-                self._set_setting("subscription", sub)
-                self._log_audit("admin", "calibrate_ls", ls_res)
-                self._conn.commit()
-                return sub
+            adm_row = self._conn.execute("SELECT * FROM accounts WHERE is_admin = 1 LIMIT 1").fetchone()
+            adm = dict(adm_row) if adm_row else {"id": "admin", "is_admin": 1}
+            if isinstance(body.get("lsSnapshot"), dict):
+                self.apply_google_sync(adm, "", body["lsSnapshot"], is_turn_sync=False, now_sec=now_sec)
+                return self.get_subscription()
 
-            if isinstance(data.get("seedBaselineSplit"), dict):
-                sp = data["seedBaselineSplit"]
-                bkey = "claudeGpt" if sp.get("bucket") == "claudeGpt" else "gemini"
-                wkey = "5h" if sp.get("window") == "5h" else "7d"
-                b_sub = sub.setdefault(bkey, {})
-                rem_val = (
-                    (b_sub.get("live5hRemainingPct") if b_sub.get("live5hRemainingPct") is not None else b_sub.get("lastRealRemaining5h"))
-                    if wkey == "5h"
-                    else (b_sub.get("live7dRemainingPct") if b_sub.get("live7dRemainingPct") is not None else b_sub.get("lastRealRemaining7d"))
-                )
-                if sp.get("initialUsedPct") is not None:
-                    initial_used_pct = float(sp["initialUsedPct"])
-                else:
-                    initial_used_pct = max(0.0, round(100.0 - float(rem_val if rem_val is not None else 100.0), 4))
-                account_shares: dict[str, float] = {}
-                if isinstance(sp.get("accountShares"), dict):
-                    account_shares = {str(k): float(v) for k, v in sp["accountShares"].items()}
-                else:
-                    ids = [str(x) for x in (sp.get("accountIds") or []) if x]
-                    if not ids:
-                        rows_acc = self._conn.execute("SELECT id FROM accounts WHERE enabled = 1").fetchall()
-                        ids = [str(r["id"]) for r in rows_acc]
-                    if ids:
-                        w = 1.0 / len(ids)
-                        account_shares = {aid: w for aid in ids}
-                split_key = "baselineSplit5h" if wkey == "5h" else "baselineSplit7d"
-                anchor_ts = float(sp["anchorTs"]) if sp.get("anchorTs") is not None else cur_now
-                b_sub[split_key] = {
-                    "anchorTs": anchor_ts,
-                    "anchorIso": sp.get("anchorIso") or utc_iso(anchor_ts),
-                    "cycleStartIso": sp.get("cycleStartIso") or b_sub.get("session5hStart" if wkey == "5h" else "weekly7dStart"),
-                    "cycleEndIso": sp.get("cycleEndIso")
-                    or (
-                        (b_sub.get("session5hEnd") or b_sub.get("live5hResetIso"))
-                        if wkey == "5h"
-                        else (b_sub.get("weekly7dEnd") or b_sub.get("live7dResetIso"))
-                    ),
-                    "initialUsedPct": initial_used_pct,
-                    "accountShares": account_shares,
-                }
-                self._set_setting("subscription", sub)
-                self._log_audit(
-                    "admin",
-                    "seed_baseline_split",
-                    {
-                        "bucket": bkey,
-                        "window": wkey,
-                        "initialUsedPct": initial_used_pct,
-                        "accountShares": account_shares,
-                    },
-                )
-                self._conn.commit()
-                return sub
+            bk = "claudeGpt" if body.get("bucket") == "claudeGpt" else "gemini"
+            buckets: dict[str, Any] = {}
+            for wk, rem_k, rst_s_k, rst_t_k in (
+                ("5h", "remaining5hPct", "reset5hInSec", "reset5hText"),
+                ("7d", "remaining7dPct", "reset7dInSec", "reset7dText"),
+            ):
+                if body.get(rem_k) is None or body.get(rem_k) == "":
+                    continue
+                rf = max(0.0, min(1.0, float(body[rem_k]) / 100.0))
+                rst_sec = body.get(rst_s_k)
+                if rst_sec is None and body.get(rst_t_k):
+                    rst_sec = parse_duration_to_sec(str(body[rst_t_k]))
+                rst_iso = utc_iso(now_sec + max(0, int(rst_sec))) if rst_sec is not None else ""
+                buckets.setdefault(bk, {})[wk] = {"remainingFraction": rf, "resetTime": rst_iso}
+            if buckets:
+                self.apply_google_sync(adm, "", {"buckets": buckets}, is_turn_sync=False, now_sec=now_sec)
+            return self.get_subscription()
 
-            bucket = "claudeGpt" if data.get("bucket") == "claudeGpt" else "gemini"
-            b_sub = sub.setdefault(bucket, {})
-
-            reset_anchor = data.get("resetAnchorWindow")
-            if reset_anchor in ("5h", "both"):
-                b_sub["session5hStart"] = utc_iso(cur_now)
-            if reset_anchor in ("7d", "both"):
-                b_sub["weekly7dStart"] = utc_iso(cur_now)
-
-            r5_in = data.get("reset5hInSec")
-            if r5_in is None and data.get("reset5hText"):
-                r5_in = parse_duration_to_sec(str(data["reset5hText"]))
-            if r5_in is not None:
-                r5_sec = max(0, min(WINDOW_5H_SEC, int(r5_in)))
-                b_sub["session5hStart"] = utc_iso(cur_now - (WINDOW_5H_SEC - r5_sec))
-
-            r7_in = data.get("reset7dInSec")
-            if r7_in is None and data.get("reset7dText"):
-                r7_in = parse_duration_to_sec(str(data["reset7dText"]))
-            if r7_in is not None:
-                r7_sec = max(0, min(WINDOW_7D_SEC, int(r7_in)))
-                b_sub["weekly7dStart"] = utc_iso(cur_now - (WINDOW_7D_SEC - r7_sec))
-
-            pool = self._compute_bucket_stats(sub, cur_now, None)[bucket]
-            source = str(data.get("source") or "manual")
-            force_abs = bool(data.get("forceAbsolute", False))
-            cal_results: list[dict[str, Any]] = []
-
-            rem5 = data.get("remaining5hPct")
-            if rem5 is not None:
-                fam5_tracked = float(pool["session5h"].get("familyTrackedUnits", pool["session5h"]["familyUsedUnits"]))
-                res5 = apply_smart_calibration(
-                    b_sub,
-                    "5h",
-                    fam5_tracked,
-                    pool["session5h"].get("cycleStartIso"),
-                    float(rem5),
-                    cur_now,
-                    source=source,
-                    force_absolute=force_abs,
-                )
-                cal_results.append(res5)
-                if res5["updatedCapacity"] or res5["baselineOffset"] > 0:
-                    sub["calibrated"] = True
-                    sub["lastCalibratedAt"] = utc_iso(cur_now)
-
-            rem7 = data.get("remaining7dPct")
-            if rem7 is not None:
-                fam7_tracked = float(pool["weekly7d"].get("familyTrackedUnits", pool["weekly7d"]["familyUsedUnits"]))
-                res7 = apply_smart_calibration(
-                    b_sub,
-                    "7d",
-                    fam7_tracked,
-                    pool["weekly7d"].get("cycleStartIso"),
-                    float(rem7),
-                    cur_now,
-                    source=source,
-                    force_absolute=force_abs,
-                )
-                cal_results.append(res7)
-                if res7["updatedCapacity"] or res7["baselineOffset"] > 0:
-                    sub["calibrated"] = True
-                    sub["lastCalibratedAt"] = utc_iso(cur_now)
-
-            sub["lastCalibrationResult"] = cal_results
-            self._set_setting("subscription", sub)
-            self._log_audit(
-                "admin",
-                "calibrate",
-                {
-                    "bucket": bucket,
-                    "remaining5hPct": rem5,
-                    "remaining7dPct": rem7,
-                    "newLimit5h": b_sub.get("limit5h"),
-                    "newLimit7d": b_sub.get("limit7d"),
-                    "results": cal_results,
+    def export_state_bundle(self) -> dict[str, Any]:
+        with self._lock:
+            cl = self.get_cluster()
+            accs = [dict(r) for r in self._conn.execute("SELECT * FROM accounts ORDER BY is_admin DESC, created_at ASC").fetchall()]
+            devs = [dict(r) for r in self._conn.execute("SELECT * FROM account_devices ORDER BY last_seen_at DESC").fetchall()]
+            ledger = [dict(r) for r in self._conn.execute("SELECT * FROM quota_ledger").fetchall()]
+            return {
+                "version": APP_VERSION,
+                "exportedAt": utc_iso(),
+                "subscription": self.get_subscription(),
+                "defaults": self.get_defaults(),
+                "cluster": {
+                    "backupServerUrl": cl.get("backupServerUrl", ""),
+                    "redirectServerUrl": cl.get("redirectServerUrl", ""),
                 },
-            )
-            self._conn.commit()
-            return sub
+                "accounts": [
+                    {
+                        "id": a["id"],
+                        "login": str(a.get("login") or a["id"]).lower(),
+                        "displayName": a["display_name"],
+                        "email": a.get("email") or "",
+                        "passwordSalt": a.get("password_salt") or "",
+                        "passwordHash": a.get("password_hash") or "",
+                        "tokenHash": a["token_hash"],
+                        "tokenPreview": a.get("token_preview") or "",
+                        "isAdmin": bool(a["is_admin"]),
+                        "enabled": bool(a["enabled"]),
+                        "gemini5hPct": float(a["gemini_5h_pct"]),
+                        "gemini7dPct": float(a["gemini_7d_pct"]),
+                        "claude5hPct": float(a["claude_5h_pct"]),
+                        "claude7dPct": float(a["claude_7d_pct"]),
+                        "enforcementMode": a.get("enforcement_mode") or "hard_block",
+                        "warnPct1": float(a.get("warn_pct_1") or 80.0),
+                        "warnPct2": float(a.get("warn_pct_2") or 95.0),
+                        "blockHeavySubagents": bool(a.get("block_heavy_subagents", 1)),
+                        "lastSeenAt": a.get("last_seen_at"),
+                        "lastHostname": a.get("last_hostname"),
+                        "lastModel": a.get("last_model"),
+                        "createdAt": a.get("created_at") or utc_iso(),
+                    }
+                    for a in accs
+                ],
+                "devices": [
+                    {
+                        "deviceId": d["device_id"],
+                        "accountId": d["account_id"],
+                        "deviceName": d.get("device_name") or "",
+                        "hostname": d.get("hostname") or "",
+                        "platform": d.get("platform") or "",
+                        "pluginVersion": d.get("plugin_version") or "",
+                        "enabled": bool(d.get("enabled", 1)),
+                        "usageJson": d.get("usage_json") or "{}",
+                        "firstSeenAt": d.get("first_seen_at") or utc_iso(),
+                        "lastSeenAt": d.get("last_seen_at") or utc_iso(),
+                        "lastModel": d.get("last_model") or "",
+                    }
+                    for d in devs
+                ],
+                "quotaLedger": [
+                    {
+                        "accountId": lr["account_id"],
+                        "bucket": lr["bucket"],
+                        "windowKey": lr["window_key"],
+                        "spentPlanPct": float(lr["spent_plan_pct"] or 0.0),
+                        "cycleResetIso": lr.get("cycle_reset_iso") or "",
+                        "updatedAt": lr.get("updated_at") or utc_iso(),
+                    }
+                    for lr in ledger
+                ],
+            }
 
-    def record_client_event(self, account_id: str, event_type: str, details: dict[str, Any]) -> None:
+    def import_state_bundle(self, bundle: dict[str, Any], apply_cluster: bool = False) -> int:
         with self._lock:
-            self._log_audit(account_id, event_type, details)
-            if event_type == "quota_exhausted":
-                now_ts = time.time()
-                sub = self._get_setting("subscription") or {}
-                bucket = "claudeGpt" if details.get("bucket") == "claudeGpt" else "gemini"
-                b_sub = sub.setdefault(bucket, {})
-                pool = self._compute_bucket_stats(sub, now_ts, None)[bucket]
-                fam5_tracked = float(pool["session5h"].get("familyTrackedUnits", pool["session5h"]["familyUsedUnits"]))
-                fam7_tracked = float(pool["weekly7d"].get("familyTrackedUnits", pool["weekly7d"]["familyUsedUnits"]))
-                lim5 = float(b_sub.get("limit5h") or 47.6)
-                lim7 = float(b_sub.get("limit7d") or 247.1)
+            now_iso = utc_iso()
+            if isinstance(bundle.get("subscription"), dict):
+                self._set_setting("subscription", bundle["subscription"])
+            if isinstance(bundle.get("defaults"), dict):
+                self._set_setting("defaults", bundle["defaults"])
+            if apply_cluster and isinstance(bundle.get("cluster"), dict):
+                cl = self.get_cluster()
+                cl["backupServerUrl"] = str(bundle["cluster"].get("backupServerUrl") or cl.get("backupServerUrl") or "")
+                cl["redirectServerUrl"] = str(bundle["cluster"].get("redirectServerUrl") or cl.get("redirectServerUrl") or "")
+                self._set_setting("cluster", cl)
 
-                sub["lastExhaustedAlert"] = {
-                    "ts": utc_iso(now_ts),
-                    "accountId": account_id,
-                    "bucket": bucket,
-                    "rawModel": details.get("rawModel", ""),
-                    "observed5hUnits": fam5_tracked,
-                    "observed7dUnits": fam7_tracked,
-                }
+            incoming_accs = bundle.get("accounts") or []
+            incoming_ids: set[str] = set()
+            for a in incoming_accs:
+                if not isinstance(a, dict) or not a.get("id") or not a.get("tokenHash"):
+                    continue
+                aid = str(a["id"])
+                incoming_ids.add(aid)
+                login = _normalize_login(a.get("login") or aid)
+                self._conn.execute(
+                    """
+                    INSERT INTO accounts(
+                        id, login, display_name, email, password_salt, password_hash,
+                        token_hash, token_preview, is_admin, enabled,
+                        gemini_5h_pct, gemini_7d_pct, claude_5h_pct, claude_7d_pct,
+                        enforcement_mode, warn_pct_1, warn_pct_2, block_heavy_subagents,
+                        last_seen_at, last_hostname, last_model, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        login=excluded.login, display_name=excluded.display_name, email=excluded.email,
+                        password_salt=excluded.password_salt, password_hash=excluded.password_hash,
+                        token_hash=excluded.token_hash, token_preview=excluded.token_preview,
+                        is_admin=excluded.is_admin, enabled=excluded.enabled,
+                        gemini_5h_pct=excluded.gemini_5h_pct, gemini_7d_pct=excluded.gemini_7d_pct,
+                        claude_5h_pct=excluded.claude_5h_pct, claude_7d_pct=excluded.claude_7d_pct,
+                        enforcement_mode=excluded.enforcement_mode, warn_pct_1=excluded.warn_pct_1,
+                        warn_pct_2=excluded.warn_pct_2, block_heavy_subagents=excluded.block_heavy_subagents,
+                        last_seen_at=excluded.last_seen_at, last_hostname=excluded.last_hostname,
+                        last_model=excluded.last_model
+                    """,
+                    (
+                        aid,
+                        login,
+                        str(a.get("displayName") or aid),
+                        str(a.get("email") or ""),
+                        str(a.get("passwordSalt") or ""),
+                        str(a.get("passwordHash") or ""),
+                        str(a["tokenHash"]),
+                        str(a.get("tokenPreview") or f"login:{login}"),
+                        1 if a.get("isAdmin") else 0,
+                        0 if a.get("enabled") is False else 1,
+                        float(a.get("gemini5hPct", 50.0)),
+                        float(a.get("gemini7dPct", 50.0)),
+                        float(a.get("claude5hPct", 50.0)),
+                        float(a.get("claude7dPct", 50.0)),
+                        a.get("enforcementMode") if a.get("enforcementMode") in ENFORCEMENT_MODES else "hard_block",
+                        float(a.get("warnPct1", 80.0)),
+                        float(a.get("warnPct2", 95.0)),
+                        0 if a.get("blockHeavySubagents") is False else 1,
+                        a.get("lastSeenAt"),
+                        a.get("lastHostname"),
+                        a.get("lastModel"),
+                        str(a.get("createdAt") or now_iso),
+                    ),
+                )
 
-                if sub.get("autoCalibrateOnExhausted", True) and details.get("lsConfirmed"):
-                    auto_res = None
-                    if fam5_tracked >= 0.65 * lim5:
-                        auto_res = apply_smart_calibration(
-                            b_sub,
-                            "5h",
-                            fam5_tracked,
-                            pool["session5h"].get("cycleStartIso"),
-                            0.0,
-                            now_ts,
-                            source="auto_exhausted",
-                        )
-                    elif fam7_tracked >= 0.65 * lim7:
-                        auto_res = apply_smart_calibration(
-                            b_sub,
-                            "7d",
-                            fam7_tracked,
-                            pool["weekly7d"].get("cycleStartIso"),
-                            0.0,
-                            now_ts,
-                            source="auto_exhausted",
-                        )
-                    if auto_res and auto_res.get("updatedCapacity"):
-                        sub["calibrated"] = True
-                        sub["lastCalibratedAt"] = utc_iso(now_ts)
-                        sub["lastCalibrationResult"] = [auto_res]
-                        self._log_audit(
-                            account_id,
-                            "auto_calibrate",
-                            {
-                                "bucket": bucket,
-                                "window": auto_res["window"],
-                                "newLimit": auto_res["newLimit"],
-                                "confidence": auto_res["confidence"],
-                            },
-                        )
+            if isinstance(bundle.get("devices"), list):
+                self._conn.execute("DELETE FROM account_devices")
+                for d in bundle["devices"]:
+                    if not isinstance(d, dict) or not d.get("deviceId") or str(d.get("accountId")) not in incoming_ids:
+                        continue
+                    uj = d.get("usageJson")
+                    uj_str = uj if isinstance(uj, str) else json.dumps(uj or {}, ensure_ascii=False)
+                    self._conn.execute(
+                        """
+                        INSERT INTO account_devices(
+                            device_id, account_id, device_name, hostname, platform, plugin_version,
+                            enabled, usage_json, first_seen_at, last_seen_at, last_model
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            str(d["deviceId"]),
+                            str(d["accountId"]),
+                            str(d.get("deviceName") or ""),
+                            str(d.get("hostname") or ""),
+                            str(d.get("platform") or ""),
+                            str(d.get("pluginVersion") or ""),
+                            0 if d.get("enabled") is False else 1,
+                            uj_str,
+                            str(d.get("firstSeenAt") or now_iso),
+                            str(d.get("lastSeenAt") or now_iso),
+                            str(d.get("lastModel") or ""),
+                        ),
+                    )
 
-                self._set_setting("subscription", sub)
+            if isinstance(bundle.get("quotaLedger"), list):
+                self._conn.execute("DELETE FROM quota_ledger")
+                for lr in bundle["quotaLedger"]:
+                    if not isinstance(lr, dict) or str(lr.get("accountId")) not in incoming_ids:
+                        continue
+                    self._conn.execute(
+                        """
+                        INSERT INTO quota_ledger(account_id, bucket, window_key, spent_plan_pct, cycle_reset_iso, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            str(lr["accountId"]),
+                            "claudeGpt" if lr.get("bucket") == "claudeGpt" else "gemini",
+                            "7d" if lr.get("windowKey") == "7d" else "5h",
+                            float(lr.get("spentPlanPct") or 0.0),
+                            str(lr.get("cycleResetIso") or ""),
+                            str(lr.get("updatedAt") or now_iso),
+                        ),
+                    )
+
+            self._log_audit("admin", "state_bundle_imported", {"accounts": len(incoming_ids)})
             self._conn.commit()
+            return len(incoming_ids)
+
+    def mirror_to_backup(self, force: bool = False) -> dict[str, Any]:
+        cl = self.get_cluster()
+        backup_url = str(cl.get("backupServerUrl") or "").strip().rstrip("/")
+        secret = str(cl.get("backupSyncSecret") or os.environ.get("QUOTA_ADMIN_TOKEN") or "").strip()
+        if not backup_url or not secret:
+            return {"ok": False, "skipped": True}
+        now_sec = time.time()
+        if not force and (now_sec - float(cl.get("lastMirrorTs") or 0.0)) < MIRROR_MIN_INTERVAL_SEC:
+            return {"ok": False, "throttled": True}
+        with self._lock:
+            cl["lastMirrorTs"] = now_sec
+            self._set_setting("cluster", cl)
+            self._conn.commit()
+        bundle = self.export_state_bundle()
+        data = json.dumps(bundle, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(
+            f"{backup_url}/api/v1/admin/state-bundle",
+            data=data,
+            headers={
+                "Content-Type": "application/json",
+                "X-Cluster-Secret": secret,
+                "X-Mirror-Source": "primary",
+                "User-Agent": f"FamilyQuotaGuard/{APP_VERSION}",
+            },
+            method="POST",
+        )
+        ok = False
+        status = ""
+        try:
+            with urllib.request.urlopen(req, timeout=6.0) as resp:
+                ok = 200 <= resp.status < 300
+                status = "ok" if ok else f"HTTP {resp.status}"
+        except urllib.error.HTTPError as exc:
+            status = f"HTTP {exc.code}"
+        except Exception as exc:
+            status = str(exc)[:120]
+        with self._lock:
+            cl2 = self.get_cluster()
+            cl2["lastMirrorAt"] = utc_iso(now_sec)
+            cl2["lastMirrorStatus"] = status
+            self._set_setting("cluster", cl2)
+            self._conn.commit()
+        return {"ok": ok, "status": status}
+
+    def schedule_mirror(self) -> None:
+        cl = self.get_cluster()
+        if not cl.get("backupServerUrl") or not (cl.get("backupSyncSecret") or os.environ.get("QUOTA_ADMIN_TOKEN")):
+            return
+        if (time.time() - float(cl.get("lastMirrorTs") or 0.0)) < MIRROR_MIN_INTERVAL_SEC:
+            return
+        t = threading.Thread(target=self.mirror_to_backup, kwargs={"force": False}, daemon=True)
+        t.start()
