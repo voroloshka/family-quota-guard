@@ -16,7 +16,7 @@ from shared.client_sync import probe_antigravity_ls, resolve_data_dir, sync_with
 
 def main() -> None:
     data_dir = resolve_data_dir(sys.argv)
-    ls = probe_antigravity_ls(data_dir, force=True)
+    ls = probe_antigravity_ls(data_dir, force=True, allow_cli_weekly=True)
     res = sync_with_server(data_dir, ls_snapshot=ls, is_turn_sync=False, timeout=8.0)
     print(
         json.dumps(

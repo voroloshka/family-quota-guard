@@ -102,10 +102,14 @@ def atomic_write_json(path: Path, data: Any) -> None:
 def _config_paths(data_dir: Path) -> list[Path]:
     paths = [data_dir / "client-config.json"]
     if ".gemini" in str(PLUGIN_ROOT.resolve()).lower():
-        root_cfg = PLUGIN_ROOT / "data" / "client-config.json"
+        std_plugin_data = Path.home() / ".gemini" / "antigravity" / "plugin_data" / "family-quota-guard"
         try:
-            if root_cfg.resolve() != paths[0].resolve():
-                paths.append(root_cfg)
+            d_res = data_dir.resolve()
+            root_data = (PLUGIN_ROOT / "data").resolve()
+            if d_res == std_plugin_data.resolve() or d_res == root_data:
+                root_cfg = PLUGIN_ROOT / "data" / "client-config.json"
+                if root_cfg.resolve() != paths[0].resolve():
+                    paths.append(root_cfg)
         except OSError:
             pass
     return paths
@@ -223,6 +227,8 @@ def _is_failover_response(code: int, resp: dict[str, Any]) -> bool:
     if code == 0 or code >= 500 or code in (403, 429):
         return True
     err = str(resp.get("error") or "").lower()
+    if code == 404 and err.startswith("not found:"):
+        return True
     return any(m in err for m in ("d1_error", "daily row read", "exceeded", "sqlite_", "unavailable"))
 
 
@@ -639,16 +645,51 @@ def _discover_process_candidates() -> list[tuple[str, int, bool, str]]:
     return candidates
 
 
-def parse_quota_summary(data: dict[str, Any]) -> dict[str, dict[str, dict[str, Any]]]:
-    """Parse RetrieveUserQuotaSummary (camelCase or snake_case) into 4 canonical windows."""
-    out: dict[str, dict[str, dict[str, Any]]] = {}
+def _normalize_reset_time_iso(raw: Any) -> str:
+    """Normalize ISO string or protobuf Timestamp dict {'seconds': ..., 'nanos': ...} to UTC ISO string."""
+    if raw is None:
+        return ""
+    if isinstance(raw, dict):
+        secs_raw = raw.get("seconds")
+        if secs_raw is not None:
+            try:
+                secs = float(secs_raw) + float(raw.get("nanos") or 0.0) / 1e9
+                if secs <= 0.0:
+                    return ""
+                return clean_reset_iso(utc_iso(secs))
+            except (TypeError, ValueError):
+                return ""
+        return ""
+    return clean_reset_iso(raw)
+
+
+def _extract_summary_groups(data: dict[str, Any]) -> list[Any] | None:
     if not isinstance(data, dict):
-        return out
-    groups = data.get("groups")
-    if not isinstance(groups, list) and isinstance(data.get("command"), dict):
-        groups = (data["command"].get("data") or {}).get("groups")
-    if not isinstance(groups, list) and isinstance(data.get("data"), dict):
-        groups = data["data"].get("groups")
+        return None
+    for path in (
+        ("groups",),
+        ("summary", "groups"),
+        ("quotaSummary", "groups"),
+        ("command", "data", "groups"),
+        ("data", "groups"),
+        ("response", "groups"),
+    ):
+        cur: Any = data
+        for k in path:
+            cur = cur.get(k) if isinstance(cur, dict) else None
+        if isinstance(cur, list):
+            return cur
+    for key in ("buckets",):
+        b = data.get(key)
+        if isinstance(b, list):
+            return [{"displayName": "", "buckets": b}]
+    return None
+
+
+def parse_quota_summary(data: dict[str, Any]) -> dict[str, dict[str, dict[str, Any]]]:
+    """Parse RetrieveUserQuotaSummary (camelCase/snake_case/protojson) into 4 canonical windows."""
+    out: dict[str, dict[str, dict[str, Any]]] = {}
+    groups = _extract_summary_groups(data)
     if not isinstance(groups, list):
         return out
 
@@ -667,35 +708,207 @@ def parse_quota_summary(data: dict[str, Any]) -> dict[str, dict[str, dict[str, A
             bid = str(b.get("bucketId") or b.get("id") or "").lower()
             bwin = str(b.get("window") or "").lower()
             bname = str(b.get("displayName") or b.get("name") or "").lower()
-            if "3p" in bid or "claude" in bid or "gpt" in bid:
+            if any(k in bid for k in ("3p", "claude", "gpt", "anthropic", "openai")):
                 bkey = "claudeGpt"
             elif "gemini" in bid:
                 bkey = "gemini"
             else:
                 bkey = default_bk
-            if bwin == "weekly" or "weekly" in bid or "weekly" in bname or "7d" in bid:
+
+            rst_raw = b.get("resetTime") if b.get("resetTime") is not None else b.get("reset_time")
+            rst_iso = _normalize_reset_time_iso(rst_raw)
+            rst_ts = parse_iso_ts(rst_iso) if rst_iso else 0.0
+
+            if (
+                any(k in bwin for k in ("weekly", "week", "7d", "7_day"))
+                or any(k in bid for k in ("weekly", "week", "7d"))
+                or any(k in bname for k in ("weekly", "week", "7d", "недел", "7 д"))
+            ):
                 wkey = "7d"
-            elif bwin == "5h" or "5h" in bid or "five hour" in bname:
+            elif (
+                any(k in bwin for k in ("5h", "five", "session"))
+                or any(k in bid for k in ("5h", "five", "session"))
+                or any(k in bname for k in ("5h", "five", "session", "5 ч", "сесс"))
+            ):
+                wkey = "5h"
+            elif rst_iso and rst_ts > cur_now + WINDOW_5H_SEC + 300:
+                wkey = "7d"
+            elif rst_iso and rst_ts > cur_now:
                 wkey = "5h"
             else:
                 continue
 
-            rst_raw = b.get("resetTime") if b.get("resetTime") is not None else b.get("reset_time")
-            rst_iso = clean_reset_iso(rst_raw)
             rf_raw = b.get("remainingFraction") if b.get("remainingFraction") is not None else b.get("remaining_fraction")
             if rf_raw is None:
-                rem_frac = 0.0 if (rst_iso and parse_iso_ts(rst_iso) > cur_now) else 1.0
+                rem_frac = 0.0 if (rst_iso and rst_ts > cur_now) else 1.0
             else:
                 try:
                     rem_frac = max(0.0, min(1.0, float(rf_raw)))
                 except (TypeError, ValueError):
                     continue
+            prev_w = out.get(bkey, {}).get(wkey)
+            if prev_w is not None and rem_frac >= prev_w["remainingFraction"]:
+                continue
             out.setdefault(bkey, {})[wkey] = {
                 "remainingFraction": rem_frac,
                 "resetTime": rst_iso,
                 "source": "ls_summary",
             }
     return out
+
+
+def parse_agy_usage_output(raw_stdout: str) -> dict[str, dict[str, dict[str, Any]]]:
+    """Parse JSON or TSV output from `agy usage --json`."""
+    if not raw_stdout or not raw_stdout.strip():
+        return {}
+    try:
+        obj = json.loads(raw_stdout.strip())
+    except Exception:
+        return {}
+    if not isinstance(obj, dict):
+        return {}
+    parsed = parse_quota_summary(obj)
+    if parsed:
+        for bobj in parsed.values():
+            for wobj in bobj.values():
+                if isinstance(wobj, dict):
+                    wobj["source"] = "agy_cli"
+        return parsed
+    out: dict[str, dict[str, dict[str, Any]]] = {}
+    resp_text = str(obj.get("response") or "")
+    for ln in resp_text.splitlines():
+        parts = [p.strip() for p in ln.split("\t")]
+        if len(parts) < 4:
+            continue
+        g_low, w_low, pct_s, rt = parts[0].lower(), parts[1].lower(), parts[2], parts[3]
+        bkey_row = "claudeGpt" if any(k in g_low for k in ("claude", "gpt", "3p")) else "gemini"
+        wkey = "7d" if ("weekly" in w_low or "7d" in w_low) else ("5h" if ("five" in w_low or "5h" in w_low) else "")
+        if not wkey or not pct_s.endswith("%"):
+            continue
+        try:
+            rem_frac = max(0.0, min(1.0, float(pct_s[:-1].strip()) / 100.0))
+        except ValueError:
+            continue
+        out.setdefault(bkey_row, {})[wkey] = {
+            "remainingFraction": rem_frac,
+            "resetTime": clean_reset_iso(rt),
+            "source": "agy_cli",
+        }
+    return out
+
+
+def _find_native_agy_binary() -> str | None:
+    """Locate a native agy executable (never .cmd/.bat wrappers to prevent CMD flashes on Windows)."""
+    found = shutil.which("agy")
+    candidates: list[Path] = []
+    if found:
+        candidates.append(Path(found))
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app:
+            candidates.append(Path(local_app) / "agy" / "bin" / "agy.exe")
+        candidates.append(Path.home() / ".local" / "bin" / "agy.exe")
+    else:
+        candidates.extend([
+            Path.home() / ".local" / "bin" / "agy",
+            Path.home() / ".agy" / "bin" / "agy",
+            Path("/opt/homebrew/bin/agy"),
+            Path("/usr/local/bin/agy"),
+        ])
+    for c in candidates:
+        if not c.is_file():
+            continue
+        if os.name == "nt" and c.suffix.lower() != ".exe":
+            continue
+        return str(c)
+    return None
+
+
+def _probe_agy_cli_weekly(data_dir: Path, timeout: float = 8.0, cache_ttl_sec: float = 300.0) -> dict[str, dict[str, dict[str, Any]]]:
+    """Silent, rate-limited (5 min cache) native `agy usage --json` fallback strictly for missing 7d windows."""
+    if os.environ.get("FQG_DISABLE_CLI_FALLBACK") == "1" or os.environ.get("FQG_INTERNAL_PROBE") == "1":
+        return {}
+    now = time.time()
+    cache_path = data_dir / "ls-weekly-cli-cache.json"
+    cached = load_json(cache_path, {})
+    if isinstance(cached, dict) and (now - float(cached.get("ts") or 0.0)) < cache_ttl_sec:
+        b = cached.get("buckets")
+        return b if isinstance(b, dict) else {}
+
+    agy_bin = _find_native_agy_binary()
+    if not agy_bin:
+        atomic_write_json(cache_path, {"ts": now, "buckets": {}, "error": "native_agy_not_found"})
+        return {}
+
+    env = dict(os.environ)
+    env["FQG_INTERNAL_PROBE"] = "1"
+    run_kw: dict[str, Any] = {
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": timeout,
+        "env": env,
+    }
+    if os.name == "nt":
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = 0
+        run_kw["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
+        run_kw["startupinfo"] = si
+
+    parsed: dict[str, dict[str, dict[str, Any]]] = {}
+    err_text = ""
+    try:
+        proc = subprocess.run([agy_bin, "usage", "--json"], **run_kw)
+        if proc.returncode == 0 and proc.stdout.strip():
+            parsed = parse_agy_usage_output(proc.stdout)
+        else:
+            err_text = (proc.stderr or proc.stdout or f"exit_{proc.returncode}").strip()[:200]
+    except Exception as exc:
+        err_text = str(exc)[:200]
+
+    atomic_write_json(cache_path, {"ts": now, "buckets": parsed, "error": err_text})
+    return parsed
+
+
+def _snapshot_has_7d(snap: dict[str, Any] | None) -> bool:
+    if not isinstance(snap, dict):
+        return False
+    buckets = snap.get("buckets")
+    if not isinstance(buckets, dict):
+        return False
+    return any(isinstance(b, dict) and isinstance(b.get("7d"), dict) for b in buckets.values())
+
+
+def _merge_weekly_fallback(snap: dict[str, Any], cli_buckets: dict[str, dict[str, dict[str, Any]]]) -> dict[str, Any]:
+    if not cli_buckets:
+        return snap
+    buckets = snap.setdefault("buckets", {})
+    changed = False
+    for bkey in BUCKETS:
+        cb = cli_buckets.get(bkey)
+        if not isinstance(cb, dict):
+            continue
+        dst = buckets.setdefault(bkey, {})
+        for wk in WINDOWS:
+            wobj = cb.get(wk)
+            if not isinstance(wobj, dict):
+                continue
+            if wk == "7d" and not isinstance(dst.get("7d"), dict):
+                dst["7d"] = dict(wobj)
+                changed = True
+            elif wk == "5h" and not isinstance(dst.get("5h"), dict):
+                dst["5h"] = dict(wobj)
+                changed = True
+    if changed:
+        snap["has7d"] = _snapshot_has_7d(snap)
+        snap["quotaSources"] = {
+            bk: {wk: (w.get("source") or "") for wk, w in bv.items() if wk in WINDOWS and isinstance(w, dict)}
+            for bk, bv in buckets.items()
+            if isinstance(bv, dict)
+        }
+    return snap
 
 
 def _query_ls_endpoint(host: str, port: int, use_tls: bool, csrf: str, timeout: float = 1.2) -> dict[str, Any] | None:
@@ -714,17 +927,12 @@ def _query_ls_endpoint(host: str, port: int, use_tls: bool, csrf: str, timeout: 
     tier_id = ""
     tier_name = ""
     got_any = False
+    summary_code = 0
+    summary_error = ""
 
-    # 1. Dual-window summary (5h + 7d exact from Google!)
-    c_sum, d_sum = http_req("POST", f"{base}/RetrieveUserQuotaSummary", {}, headers=hdrs, timeout=timeout, insecure_loopback=True)
-    if c_sum == 200 and isinstance(d_sum, dict):
-        parsed = parse_quota_summary(d_sum)
-        if parsed:
-            buckets = parsed
-            got_any = True
-
-    # 2. UserStatus (email, tier, and 5h fallback / per-model quotaInfo)
+    # 1. Fast GetUserStatus probe confirms live LS in <1.2s and fetches email/tier + 5h/per-model fallback
     c_us, d_us = http_req("POST", f"{base}/GetUserStatus", {}, headers=hdrs, timeout=timeout, insecure_loopback=True)
+    us_flat_windows: dict[str, dict[str, dict[str, Any]]] = {}
     if c_us == 200 and isinstance(d_us, dict) and isinstance(d_us.get("userStatus"), dict):
         got_any = True
         us = d_us["userStatus"]
@@ -741,28 +949,53 @@ def _query_ls_endpoint(host: str, port: int, use_tls: bool, csrf: str, timeout: 
                 q = cfg.get("quotaInfo")
                 if not isinstance(q, dict):
                     continue
-                rt = clean_reset_iso(q.get("resetTime"))
-                rf_raw = q.get("remainingFraction")
+                rt = _normalize_reset_time_iso(q.get("resetTime") or q.get("reset_time"))
+                rf_raw = q.get("remainingFraction") if q.get("remainingFraction") is not None else q.get("remaining_fraction")
                 if rf_raw is None:
                     rem_frac = 0.0 if (rt and parse_iso_ts(rt) > now) else 1.0
                 else:
-                    rem_frac = max(0.0, min(1.0, float(rf_raw)))
+                    try:
+                        rem_frac = max(0.0, min(1.0, float(rf_raw)))
+                    except (TypeError, ValueError):
+                        continue
                 bkey = classify_bucket(str(cfg.get("label") or ""))
-                prev = ls_flat.get(bkey)
-                if prev is None or rem_frac < prev["remainingFraction"]:
-                    ls_flat[bkey] = {"remainingFraction": rem_frac, "resetTime": rt}
-            for bkey, info in ls_flat.items():
-                rt = info["resetTime"]
+                q_win = str(q.get("window") or "").lower()
                 rts = parse_iso_ts(rt) if rt else 0.0
                 if rt and rts <= now:
                     continue
-                wk = "7d" if (rt and (rts - now) > WINDOW_5H_SEC + 300) else "5h"
-                if wk not in buckets.get(bkey, {}):
-                    buckets.setdefault(bkey, {})[wk] = {
-                        "remainingFraction": info["remainingFraction"],
-                        "resetTime": rt,
-                        "source": "ls_status",
-                    }
+                if any(k in q_win for k in ("weekly", "week", "7d")) or (rt and (rts - now) > WINDOW_5H_SEC + 300):
+                    wk = "7d"
+                else:
+                    wk = "5h"
+                prev = ls_flat.get(f"{bkey}:{wk}")
+                if prev is None or rem_frac < prev["remainingFraction"]:
+                    ls_flat[f"{bkey}:{wk}"] = {"bkey": bkey, "wk": wk, "remainingFraction": rem_frac, "resetTime": rt}
+            for info in ls_flat.values():
+                us_flat_windows.setdefault(info["bkey"], {})[info["wk"]] = {
+                    "remainingFraction": info["remainingFraction"],
+                    "resetTime": info["resetTime"],
+                    "source": "ls_status",
+                }
+
+    # 2. Dual-window summary (5h + 7d exact from Google!) — allow 4.0s once LS is confirmed alive
+    summary_timeout = max(timeout, 4.0) if got_any else timeout
+    c_sum, d_sum = http_req("POST", f"{base}/RetrieveUserQuotaSummary", {}, headers=hdrs, timeout=summary_timeout, insecure_loopback=True)
+    summary_code = c_sum
+    if c_sum == 200 and isinstance(d_sum, dict):
+        parsed = parse_quota_summary(d_sum)
+        if parsed:
+            buckets = parsed
+            got_any = True
+        else:
+            summary_error = "empty_or_unrecognized_summary_shape"
+    else:
+        summary_error = str(d_sum.get("error") or (f"HTTP {c_sum}" if c_sum else "timeout_or_conn_error"))[:160]
+
+    # Merge any missing windows from GetUserStatus
+    for bkey, wmap in us_flat_windows.items():
+        for wk, winfo in wmap.items():
+            if wk not in buckets.get(bkey, {}):
+                buckets.setdefault(bkey, {})[wk] = winfo
 
     if not got_any or not buckets:
         return None
@@ -776,6 +1009,11 @@ def _query_ls_endpoint(host: str, port: int, use_tls: bool, csrf: str, timeout: 
             del buckets[bkey]
     if not buckets:
         return None
+    quota_sources = {
+        bk: {wk: (w.get("source") or "") for wk, w in bv.items() if wk in WINDOWS and isinstance(w, dict)}
+        for bk, bv in buckets.items()
+        if isinstance(bv, dict)
+    }
     return {
         "capturedAt": utc_iso(now),
         "capturedTs": now,
@@ -783,6 +1021,10 @@ def _query_ls_endpoint(host: str, port: int, use_tls: bool, csrf: str, timeout: 
         "userTierId": tier_id,
         "userTierName": tier_name,
         "buckets": buckets,
+        "has7d": any(isinstance(b.get("7d"), dict) for b in buckets.values()),
+        "summaryHttpCode": summary_code,
+        "summaryError": summary_error,
+        "quotaSources": quota_sources,
     }
 
 
@@ -831,6 +1073,7 @@ def probe_antigravity_ls(
     data_dir: Path,
     force: bool = False,
     max_age_sec: float = 12.0,
+    allow_cli_weekly: bool = False,
 ) -> dict[str, Any] | None:
     """Silently query running Antigravity Language Server for exact Google 5h + 7d quota."""
     if os.environ.get("FQG_DISABLE_LS") == "1":
@@ -840,11 +1083,16 @@ def probe_antigravity_ls(
     cached = load_json(snap_path, None)
     if not force and isinstance(cached, dict) and isinstance(cached.get("buckets"), dict):
         if (now - float(cached.get("capturedTs") or 0.0)) < max_age_sec:
+            if allow_cli_weekly and not _snapshot_has_7d(cached):
+                cached = _merge_weekly_fallback(cached, _probe_agy_cli_weekly(data_dir))
+                atomic_write_json(snap_path, cached)
             return cached
 
     for host, port, use_tls, tok in _candidate_list(data_dir):
         snap = _query_ls_endpoint(host, port, use_tls, tok, timeout=1.2)
         if snap:
+            if allow_cli_weekly and not _snapshot_has_7d(snap):
+                snap = _merge_weekly_fallback(snap, _probe_agy_cli_weekly(data_dir))
             _save_ls_endpoint(data_dir, f"{host}:{port}", tok, use_tls=use_tls)
             atomic_write_json(snap_path, snap)
             return snap
@@ -858,6 +1106,8 @@ def probe_antigravity_ls(
         for host, port, use_tls, tok in _discover_process_candidates():
             snap = _query_ls_endpoint(host, port, use_tls, tok, timeout=1.2)
             if snap:
+                if allow_cli_weekly and not _snapshot_has_7d(snap):
+                    snap = _merge_weekly_fallback(snap, _probe_agy_cli_weekly(data_dir))
                 _save_ls_endpoint(data_dir, f"{host}:{port}", tok, use_tls=use_tls)
                 atomic_write_json(snap_path, snap)
                 return snap
@@ -945,6 +1195,7 @@ def sync_with_server(
     exhausted_bucket: str = "",
     ls_snapshot: dict[str, Any] | None = None,
     timeout: float = 3.5,
+    allow_cli_weekly: bool = False,
 ) -> dict[str, Any]:
     """Sync direct Google LS quota snapshot & delta with primary/backup server."""
     cfg = load_client_config(data_dir)
@@ -958,7 +1209,7 @@ def sync_with_server(
     cache_path = data_dir / "state-cache.json"
 
     if ls_snapshot is None:
-        ls_snapshot = probe_antigravity_ls(data_dir, force=force_ls)
+        ls_snapshot = probe_antigravity_ls(data_dir, force=force_ls, allow_cli_weekly=allow_cli_weekly)
 
     online = False
     auth_error = False

@@ -366,11 +366,7 @@ export function computeGoogleSyncDeltas(
               bSub[initBaseK] = r4(Number(bSub[initBaseK] || 0.0) + serverDrop);
             }
           } else if (cdVal !== null) {
-            const lastTsPrev = Number(bSub[lastSyncTsK] || 0.0);
-            const lastAccPrev = String(bSub[lastSyncAccK] || "");
-            const preTs = Number(clientPreTs || 0.0);
-            const otherSynced = preTs > 0.0 && lastTsPrev > preTs && lastAccPrev !== accountId;
-            attributedDelta = r4(otherSynced ? Math.min(serverDrop, cdVal) : cdVal);
+            attributedDelta = r4(Math.min(serverDrop, cdVal));
             if (serverDrop > attributedDelta) {
               bSub[initBaseK] = r4(Number(bSub[initBaseK] || 0.0) + (serverDrop - attributedDelta));
             }

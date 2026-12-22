@@ -67,15 +67,37 @@ def _should_emit_warning(data_dir: Path, conv_id: str, bucket: str, threshold_bu
 def _save_pre_turn_snapshot(data_dir: Path, conv_id: str, ls_snap: dict[str, Any] | None) -> None:
     if not isinstance(ls_snap, dict):
         return
-    atomic_write_json(
-        data_dir / "pre-turn-ls.json",
-        {
-            "ts": time.time(),
-            "convId": conv_id,
-            "buckets": ls_snap.get("buckets") or {},
-            "googleEmail": ls_snap.get("googleEmail") or "",
-        },
-    )
+    path = data_dir / "pre-turn-ls.json"
+    existing = load_json(path, {})
+    by_conv = existing.get("byConv") if isinstance(existing, dict) and isinstance(existing.get("byConv"), dict) else {}
+    now = time.time()
+    entry = {
+        "ts": now,
+        "convId": conv_id,
+        "buckets": ls_snap.get("buckets") or {},
+        "googleEmail": ls_snap.get("googleEmail") or "",
+    }
+    if conv_id:
+        by_conv[conv_id] = entry
+        if len(by_conv) > 20:
+            newest = sorted(
+                by_conv.items(),
+                key=lambda kv: float((kv[1] or {}).get("ts") or 0.0) if isinstance(kv[1], dict) else 0.0,
+                reverse=True,
+            )[:20]
+            by_conv = dict(newest)
+    atomic_write_json(path, {**entry, "byConv": by_conv})
+
+
+def _load_pre_turn_snapshot(data_dir: Path, conv_id: str) -> dict[str, Any] | None:
+    raw = load_json(data_dir / "pre-turn-ls.json", None)
+    if not isinstance(raw, dict):
+        return None
+    if conv_id and isinstance(raw.get("byConv"), dict):
+        per_conv = raw["byConv"].get(conv_id)
+        if isinstance(per_conv, dict) and isinstance(per_conv.get("buckets"), dict):
+            return per_conv
+    return raw
 
 
 def handle_pre_invocation(data_dir: Path, payload: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
@@ -128,8 +150,8 @@ def _sync_after_turn(data_dir: Path, payload: dict[str, Any], *, is_stop: bool) 
     conv_id = str(payload.get("conversationId") or "")
     bucket = classify_bucket(model_name)
 
-    post_snap = probe_antigravity_ls(data_dir, force=True)
-    pre_snap = load_json(data_dir / "pre-turn-ls.json", None)
+    post_snap = probe_antigravity_ls(data_dir, force=True, allow_cli_weekly=True)
+    pre_snap = _load_pre_turn_snapshot(data_dir, conv_id)
     pre_ts = float(pre_snap.get("ts") or 0.0) if isinstance(pre_snap, dict) else 0.0
     deltas, any_nonzero = compute_ls_deltas(pre_snap, post_snap)
 
@@ -139,15 +161,13 @@ def _sync_after_turn(data_dir: Path, payload: dict[str, Any], *, is_stop: bool) 
     phrase_exhausted = any(ph in err_text for ph in EXHAUSTED_PHRASES)
     exhausted_bucket = bucket if (ls_exhausted or phrase_exhausted) else ""
 
-    if is_stop and not any_nonzero and not exhausted_bucket:
+    if not any_nonzero and not exhausted_bucket:
         meta = load_json(data_dir / "last-sync-meta.json", {})
-        if isinstance(meta, dict) and (time.time() - float(meta.get("ts") or 0.0)) < 5.0:
+        dedup_sec = 5.0 if is_stop else 3.0
+        if isinstance(meta, dict) and (time.time() - float(meta.get("ts") or 0.0)) < dedup_sec:
             return {}
 
-    # Advance baseline before network call to prevent double-counting on Stop
-    _save_pre_turn_snapshot(data_dir, conv_id, post_snap)
-
-    sync_with_server(
+    sync_res = sync_with_server(
         data_dir,
         model_name=model_name,
         is_subagent_heavy=False,
@@ -156,8 +176,11 @@ def _sync_after_turn(data_dir: Path, payload: dict[str, Any], *, is_stop: bool) 
         client_pre_ts=pre_ts,
         exhausted_bucket=exhausted_bucket,
         ls_snapshot=post_snap,
-        timeout=2.5,
+        timeout=3.5,
     )
+    # Only advance baseline once server acknowledged the sync; on timeout/offline keep baseline so delta is retried
+    if isinstance(sync_res, dict) and sync_res.get("online"):
+        _save_pre_turn_snapshot(data_dir, conv_id, post_snap)
     return {}
 
 

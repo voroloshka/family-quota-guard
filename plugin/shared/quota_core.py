@@ -387,14 +387,7 @@ def compute_google_sync_deltas(
                         if server_drop > 0.0:
                             b_sub[init_base_k] = round(float(b_sub.get(init_base_k) or 0.0) + server_drop, 4)
                     elif cd_val is not None:
-                        last_ts_prev = float(b_sub.get(last_sync_ts_k) or 0.0)
-                        last_acc_prev = str(b_sub.get(last_sync_acc_k) or "")
-                        other_synced = (
-                            client_pre_ts > 0.0
-                            and last_ts_prev > float(client_pre_ts)
-                            and last_acc_prev != account_id
-                        )
-                        attributed_delta = round(min(server_drop, cd_val) if other_synced else cd_val, 4)
+                        attributed_delta = round(min(server_drop, cd_val), 4)
                         if server_drop > attributed_delta:
                             b_sub[init_base_k] = round(
                                 float(b_sub.get(init_base_k) or 0.0) + (server_drop - attributed_delta), 4

@@ -88,13 +88,24 @@ function renderQuotaCard(title, win, isAdminPool = false) {
   const pct = isAdminPool ? (win.familyPct ?? 0) : (win.personalPct ?? 0);
   const rem = isAdminPool ? (win.familyRemainingPct ?? 100) : (win.personalRemainingPct ?? 100);
   const isLive = win.quotaSource === "google_ls";
+  const isStale = isLive && Boolean(win.stale);
   const badgeCls = barCls(isAdminPool ? pct : Math.max(pct, win.familyPct ?? 0));
+  const updShort = win.liveUpdatedAt ? String(win.liveUpdatedAt).slice(5, 16).replace("T", " ") : "";
+  const unattr = Number(win.unattributedPlanPct ?? 0);
+  const statusPill = isStale
+    ? `<span class="pill warn">Устарело</span>`
+    : (isLive ? `<span class="pill live">Google Live</span>` : `<span class="pill">Ожидание LS</span>`);
+  const footerLeft = isLive
+    ? (isAdminPool && unattr > 0.1
+        ? `Нераспр.: ${unattr}%${updShort ? ` · ${esc(updShort)}` : ""}`
+        : (updShort ? `Обн.: ${esc(updShort)} UTC` : "Прямой съём Google"))
+    : "Откройте Antigravity IDE";
   return `
     <div class="card">
       <div class="row between">
         <strong>${esc(title)}</strong>
         <div class="row" style="gap:4px">
-          ${isLive ? `<span class="pill live">Google Live</span>` : `<span class="pill">Ожидание LS</span>`}
+          ${statusPill}
           <span class="pill ${badgeCls}">${isAdminPool ? `${rem}% ост.` : `Пул: ${win.familyRemainingPct ?? 100}% ост.`}</span>
         </div>
       </div>
@@ -102,7 +113,7 @@ function renderQuotaCard(title, win, isAdminPool = false) {
       <div class="sub">${isAdminPool ? "израсходовано семьёй (Google)" : `личный лимит: ${win.personalPct ?? 0}% · общий пул Google: ${win.familyPct ?? 0}% исп.`}</div>
       <div class="bar-bg"><div class="bar-fill ${barCls(pct)}" style="width:${Math.min(100, pct)}%"></div></div>
       <div class="row between sub">
-        <span>${isLive ? "Прямой съём Google" : "Откройте Antigravity IDE"}</span>
+        <span>${footerLeft}</span>
         <span>Сброс: ${fmtDur(win.resetInSec)}</span>
       </div>
     </div>

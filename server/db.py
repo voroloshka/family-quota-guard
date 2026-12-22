@@ -651,6 +651,21 @@ class QuotaDatabase:
         else:
             raw_plan_pct = fam_pct
 
+        sum_accounts_raw = 0.0
+        for (_, lbk, lwk), lr in ledger_map.items():
+            if lbk != bucket or lwk != win_key:
+                continue
+            lr_rst = clean_reset_iso(lr.get("cycle_reset_iso"))
+            if not live_rst_iso or not lr_rst or abs(parse_iso_ts(lr_rst) - live_rst_ts) <= 1800.0:
+                sum_accounts_raw += max(0.0, float(lr.get("spent_plan_pct") or 0.0))
+        sum_accounts_plan_pct = _r1(sum_accounts_raw)
+        unattributed_plan_pct = max(0.0, _r1(fam_pct - sum_accounts_raw))
+        init_base_k = "initialBaseline5hPct" if is_5h else "initialBaseline7dPct"
+        initial_baseline_pct = _r1(max(0.0, float(b_sub.get(init_base_k) or 0.0)))
+        live_upd_ts = parse_iso_ts(live_upd_iso) if live_upd_iso else 0.0
+        stale_after_sec = 7200.0 if is_5h else 21600.0
+        stale = live_upd_ts > 0.0 and (now_sec - live_upd_ts) > stale_after_sec
+
         plan_pct = _r1(raw_plan_pct) if account_row else fam_pct
         personal_pct = _r1((raw_plan_pct / eff_share) * 100.0) if account_row else fam_pct
         return {
@@ -660,6 +675,10 @@ class QuotaDatabase:
             "familyRemainingPct": fam_rem,
             "quotaSource": "google_ls",
             "liveUpdatedAt": live_upd_iso,
+            "stale": stale,
+            "sumAccountsPlanPct": sum_accounts_plan_pct,
+            "unattributedPlanPct": unattributed_plan_pct,
+            "initialBaselinePct": initial_baseline_pct,
             "usedUnits": plan_pct,
             "personalLimitUnits": _r1(share_pct),
             "sharePct": _r1(share_pct),
@@ -972,6 +991,25 @@ class QuotaDatabase:
                     (json.dumps(dev_usage, ensure_ascii=False), acc_row["id"], device_id),
                 )
 
+            # Reconcile initialBaseline directly against real Google used minus sum of ledger rows
+            for item in res["deltas"]:
+                bk = item["bucket"]
+                wk = item["window"]
+                rst_iso = clean_reset_iso(item.get("resetIso"))
+                rst_ts = parse_iso_ts(rst_iso) if rst_iso else 0.0
+                rem_pct = max(0.0, min(100.0, float(item.get("remainingPct", 100.0))))
+                google_used = max(0.0, 100.0 - rem_pct)
+                sum_users = 0.0
+                for lr in self._conn.execute(
+                    "SELECT spent_plan_pct, cycle_reset_iso FROM quota_ledger WHERE bucket = ? AND window_key = ?",
+                    (bk, wk),
+                ).fetchall():
+                    lr_rst = clean_reset_iso(lr["cycle_reset_iso"])
+                    if not rst_iso or not lr_rst or abs(parse_iso_ts(lr_rst) - rst_ts) <= 1800.0:
+                        sum_users += max(0.0, float(lr["spent_plan_pct"] or 0.0))
+                base_k = "initialBaseline5hPct" if wk == "5h" else "initialBaseline7dPct"
+                sub.setdefault(bk, {})[base_k] = _r4(max(0.0, google_used - sum_users))
+
             self._set_setting("subscription", sub)
             self._conn.commit()
             return res
@@ -1217,16 +1255,25 @@ class QuotaDatabase:
             rebalanced: dict[str, Any] = {}
             all_accs = [dict(r) for r in self._conn.execute("SELECT * FROM accounts WHERE enabled = 1").fetchall()]
 
+            now_sec = time.time()
             for key, bk, wk, share_col in fields:
                 if key not in body:
                     continue
                 raw_val = body[key]
                 b_sub = sub.get(bk) or {}
                 rst_iso = clean_reset_iso(b_sub.get("live5hResetIso" if wk == "5h" else "live7dResetIso"))
+                cycle_expired = is_cycle_expired(rst_iso, now_sec)
                 rem_raw = b_sub.get("live5hRemainingPct" if wk == "5h" else "live7dRemainingPct")
                 base_k = "initialBaseline5hPct" if wk == "5h" else "initialBaseline7dPct"
+                google_used = max(0.0, 100.0 - float(rem_raw)) if (not cycle_expired and rem_raw is not None) else 0.0
 
                 if raw_val is None or raw_val == "":
+                    prev_lr = self._conn.execute(
+                        "SELECT spent_plan_pct FROM quota_ledger WHERE account_id = ? AND bucket = ? AND window_key = ?",
+                        (acc_id, bk, wk),
+                    ).fetchone()
+                    if prev_lr and not cycle_expired and float(prev_lr["spent_plan_pct"] or 0.0) > 0:
+                        sub.setdefault(bk, {})[base_k] = _r4(float(sub.get(bk, {}).get(base_k) or 0.0) + float(prev_lr["spent_plan_pct"]))
                     self._conn.execute(
                         "DELETE FROM quota_ledger WHERE account_id = ? AND bucket = ? AND window_key = ?",
                         (acc_id, bk, wk),
@@ -1244,12 +1291,11 @@ class QuotaDatabase:
                     ON CONFLICT(account_id, bucket, window_key) DO UPDATE SET
                         spent_plan_pct=excluded.spent_plan_pct, cycle_reset_iso=excluded.cycle_reset_iso, updated_at=excluded.updated_at
                     """,
-                    (acc_id, bk, wk, target_r, rst_iso, now_iso),
+                    (acc_id, bk, wk, target_r, "" if cycle_expired else rst_iso, now_iso),
                 )
                 applied[key] = target_r
 
                 if rebalance:
-                    google_used = max(0.0, 100.0 - float(rem_raw)) if rem_raw is not None else 0.0
                     others = [a for a in all_accs if a["id"] != acc_id]
                     if others and google_used > 0.0:
                         rem_pool = max(0.0, _r1(google_used - target_r))
@@ -1281,7 +1327,18 @@ class QuotaDatabase:
                                 (o["id"], bk, wk, o_pct, rst_iso, now_iso),
                             )
                             rebalanced[f"{o['id']}.{key}"] = o_pct
-                        sub[bk][base_k] = 0.0
+                        sub.setdefault(bk, {})[base_k] = 0.0
+                else:
+                    rst_ts = parse_iso_ts(rst_iso) if rst_iso else 0.0
+                    sum_users = 0.0
+                    for lr in self._conn.execute(
+                        "SELECT spent_plan_pct, cycle_reset_iso FROM quota_ledger WHERE bucket = ? AND window_key = ?",
+                        (bk, wk),
+                    ).fetchall():
+                        lr_rst = clean_reset_iso(lr["cycle_reset_iso"])
+                        if not rst_iso or not lr_rst or abs(parse_iso_ts(lr_rst) - rst_ts) <= 1800.0:
+                            sum_users += max(0.0, float(lr["spent_plan_pct"] or 0.0))
+                    sub.setdefault(bk, {})[base_k] = _r4(max(0.0, google_used - sum_users))
 
             self._set_setting("subscription", sub)
             self._log_audit(acc_id, "usage_manual_set", {"applied": applied, "rebalanced": rebalanced})

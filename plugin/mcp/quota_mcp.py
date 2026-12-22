@@ -51,6 +51,7 @@ def _sync_and_fetch_member(force_ls: bool = False) -> dict[str, Any]:
         force_ls=force_ls,
         is_turn_sync=False,
         timeout=6.0,
+        allow_cli_weekly=force_ls,
     )
     return {
         "generatedAt": res.get("generatedAt"),
@@ -478,7 +479,7 @@ def handle_message(msg: dict[str, Any]) -> None:
             has_manual = any(payload.get(k) not in (None, "") for k in ("usageText", "remaining5hPct", "remaining7dPct", "resetCalibration"))
             use_ls = bool(payload.pop("autoFromLs", not has_manual))
             if use_ls and not has_manual:
-                ls_snap = probe_antigravity_ls(DATA_DIR, force=True)
+                ls_snap = probe_antigravity_ls(DATA_DIR, force=True, allow_cli_weekly=True)
                 if not ls_snap:
                     _reply(req_id, _tool_ok("Локальный Antigravity Language Server не найден.", {"ok": False, "error": "LS unavailable"}))
                     return
@@ -588,7 +589,7 @@ def handle_message(msg: dict[str, Any]) -> None:
             return
 
         if name == "admin_auto_calibrate_ls":
-            ls_snap = probe_antigravity_ls(DATA_DIR, force=True)
+            ls_snap = probe_antigravity_ls(DATA_DIR, force=True, allow_cli_weekly=True)
             if not ls_snap:
                 _reply(req_id, _tool_ok("ls_unavailable", {"ok": False, "error": "Локальный Antigravity LS не найден. Убедитесь, что Antigravity открыт."}))
                 return

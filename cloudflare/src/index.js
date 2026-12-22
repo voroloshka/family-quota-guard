@@ -498,6 +498,20 @@ function computeWindowView(state, bucket, winKey, accountRow, nowSec) {
     rawPlanPct = famPct;
   }
 
+  const sumAccountsRaw = Array.from(state.ledger.values()).reduce((acc, lr) => {
+    if (lr.bucket !== bucket || lr.window_key !== winKey) return acc;
+    const lrRst = cleanResetIso(lr.cycle_reset_iso);
+    const cycleMatches = !liveRstIso || !lrRst || Math.abs(parseIsoTs(lrRst) - liveRstTs) <= 1800.0;
+    return cycleMatches ? acc + Math.max(0.0, Number(lr.spent_plan_pct || 0.0)) : acc;
+  }, 0.0);
+  const sumAccountsPlanPct = r1(sumAccountsRaw);
+  const unattributedPlanPct = Math.max(0.0, r1(famPct - sumAccountsRaw));
+  const initBaseKey = is5h ? "initialBaseline5hPct" : "initialBaseline7dPct";
+  const initialBaselinePct = r1(Math.max(0.0, Number(bSub[initBaseKey] || 0.0)));
+  const liveUpdTs = liveUpdIso ? parseIsoTs(liveUpdIso) : 0.0;
+  const staleAfterSec = is5h ? 7200.0 : 21600.0;
+  const stale = liveUpdTs > 0.0 && nowSec - liveUpdTs > staleAfterSec;
+
   const planPct = accountRow ? r1(rawPlanPct) : famPct;
   const personalPct = accountRow ? r1((rawPlanPct / effShare) * 100.0) : famPct;
 
@@ -508,6 +522,10 @@ function computeWindowView(state, bucket, winKey, accountRow, nowSec) {
     familyRemainingPct: famRem,
     quotaSource: "google_ls",
     liveUpdatedAt: liveUpdIso || null,
+    stale,
+    sumAccountsPlanPct,
+    unattributedPlanPct,
+    initialBaselinePct,
     usedUnits: planPct,
     personalLimitUnits: r1(sharePct),
     sharePct: r1(sharePct),
@@ -1024,6 +1042,27 @@ async function applyGoogleSyncD1(db, state, accRow, devRow, lsSnapshot, opts = {
         .prepare("UPDATE account_devices SET usage_json = ? WHERE account_id = ? AND device_id = ?")
         .bind(devRow.usage_json, devRow.account_id, devRow.device_id)
     );
+  }
+
+  // Reconcile initialBaseline directly against real Google used minus sum of ledger rows
+  for (const item of res.deltas) {
+    const bk = item.bucket;
+    const wk = item.window;
+    const rstIso = cleanResetIso(item.resetIso);
+    const rstTs = rstIso ? parseIsoTs(rstIso) : 0.0;
+    const remPct = Math.max(0.0, Math.min(100.0, Number(item.remainingPct ?? 100.0)));
+    const googleUsed = Math.max(0.0, 100.0 - remPct);
+    let sumUsers = 0.0;
+    for (const lr of state.ledger.values()) {
+      if (lr.bucket !== bk || lr.window_key !== wk) continue;
+      const lrRst = cleanResetIso(lr.cycle_reset_iso);
+      if (!rstIso || !lrRst || Math.abs(parseIsoTs(lrRst) - rstTs) <= 1800.0) {
+        sumUsers += Math.max(0.0, Number(lr.spent_plan_pct || 0.0));
+      }
+    }
+    const baseKey = wk === "5h" ? "initialBaseline5hPct" : "initialBaseline7dPct";
+    state.sub[bk] = state.sub[bk] || {};
+    state.sub[bk][baseKey] = r4(Math.max(0.0, googleUsed - sumUsers));
   }
 
   stmts.push(
@@ -1851,10 +1890,19 @@ export default {
               const rawVal = body[key];
               const bSub = state.sub[bk] || {};
               const rstIso = cleanResetIso(wk === "5h" ? bSub.live5hResetIso : bSub.live7dResetIso);
+              const cycleExpired = isCycleExpired(rstIso, nowSec);
               const remRaw = wk === "5h" ? bSub.live5hRemainingPct : bSub.live7dRemainingPct;
               const baseKey = wk === "5h" ? "initialBaseline5hPct" : "initialBaseline7dPct";
+              const googleUsed = !cycleExpired && remRaw !== undefined && remRaw !== null
+                ? Math.max(0.0, 100.0 - Number(remRaw))
+                : 0.0;
 
               if (rawVal === null || rawVal === "") {
+                const prevRow = state.ledger.get(ledgerKey(accId, bk, wk));
+                if (prevRow && !cycleExpired && Number(prevRow.spent_plan_pct || 0) > 0) {
+                  state.sub[bk] = state.sub[bk] || {};
+                  state.sub[bk][baseKey] = r4(Number(state.sub[bk][baseKey] || 0) + Number(prevRow.spent_plan_pct));
+                }
                 state.ledger.delete(ledgerKey(accId, bk, wk));
                 stmts.push(db.prepare("DELETE FROM quota_ledger WHERE account_id = ? AND bucket = ? AND window_key = ?").bind(accId, bk, wk));
                 applied[key] = null;
@@ -1865,11 +1913,10 @@ export default {
                 return jsonResponse(400, { error: `Invalid ${key}: must be 0..100` });
               }
               const targetR = r1(targetPct);
-              upsertLedger(accId, bk, wk, targetR, rstIso);
+              upsertLedger(accId, bk, wk, targetR, cycleExpired ? "" : rstIso);
               applied[key] = targetR;
 
               if (rebalance) {
-                const googleUsed = remRaw !== undefined && remRaw !== null ? Math.max(0.0, 100.0 - Number(remRaw)) : 0.0;
                 const others = state.accounts.filter((a) => a.id !== accId && Boolean(a.enabled));
                 if (others.length > 0 && googleUsed > 0.0) {
                   const remPool = Math.max(0.0, r1(googleUsed - targetR));
@@ -1890,6 +1937,18 @@ export default {
                   state.sub[bk] = state.sub[bk] || {};
                   state.sub[bk][baseKey] = 0.0;
                 }
+              } else {
+                let sumUsers = 0.0;
+                const rstTs = rstIso ? parseIsoTs(rstIso) : 0.0;
+                for (const lr of state.ledger.values()) {
+                  if (lr.bucket !== bk || lr.window_key !== wk) continue;
+                  const lrRst = cleanResetIso(lr.cycle_reset_iso);
+                  if (!rstIso || !lrRst || Math.abs(parseIsoTs(lrRst) - rstTs) <= 1800.0) {
+                    sumUsers += Math.max(0.0, Number(lr.spent_plan_pct || 0.0));
+                  }
+                }
+                state.sub[bk] = state.sub[bk] || {};
+                state.sub[bk][baseKey] = r4(Math.max(0.0, googleUsed - sumUsers));
               }
             }
 

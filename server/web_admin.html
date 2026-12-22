@@ -367,11 +367,18 @@ function renderAll() {
   ].map(([title, w]) => {
     if (!w) return '';
     const live = w.quotaSource === 'google_ls';
+    const stale = live && Boolean(w.stale);
+    const updShort = w.liveUpdatedAt ? String(w.liveUpdatedAt).slice(5, 16).replace('T', ' ') + ' UTC' : '';
+    const unattr = Number(w.unattributedPlanPct ?? 0);
+    const badge = stale ? '<span class="badge warn">Устарело</span>' : (live ? '<span class="badge ok">Google Live</span>' : '<span class="badge warn">Ожидание LS</span>');
+    const infoParts = [`Сброс: ${fmtDur(w.resetInSec)}`];
+    if (unattr > 0.1) infoParts.push(`нераспр.: ${unattr}%`);
+    if (updShort) infoParts.push(`обн.: ${esc(updShort)}`);
     return `<div class="card">
-      <div class="row between"><span class="muted">${esc(title)}</span><span class="badge ${live?'ok':'warn'}">${live?'Google Live':'Ожидание LS'}</span></div>
+      <div class="row between"><span class="muted">${esc(title)}</span>${badge}</div>
       <div class="row between" style="margin-top:4px"><strong style="font-size:20px">${w.familyPct}% исп.</strong><span class="muted">${w.familyRemainingPct}% ост.</span></div>
       <div class="bar-bg"><div class="bar-fill ${barClass(w.familyPct)}" style="width:${Math.min(100,w.familyPct)}%"></div></div>
-      <div class="muted">Сброс: ${fmtDur(w.resetInSec)}</div>
+      <div class="muted">${infoParts.join(' · ')}</div>
     </div>`;
   }).join('');
 

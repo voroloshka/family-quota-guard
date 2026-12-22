@@ -799,6 +799,103 @@ class TestServerHooksMcpAndClusterV4(unittest.TestCase):
         self.assertTrue(any_nz)
         self.assertAlmostEqual(deltas["gemini"]["5h"], 8.0, places=2)
 
+    def test_7d_protojson_parsing_cli_parser_and_404_failover(self) -> None:
+        from plugin.shared.client_sync import _is_failover_response, parse_agy_usage_output
+
+        now_ts = time.time()
+        r7_sec = int(now_ts + 5 * 86400)
+        r5_sec = int(now_ts + 3 * 3600)
+        parsed = parse_quota_summary(
+            {
+                "summary": {
+                    "groups": [
+                        {
+                            "displayName": "Gemini Models",
+                            "buckets": [
+                                {"id": "gemini-weekly", "window": "7_day", "remainingFraction": 0.6013, "resetTime": {"seconds": str(r7_sec)}},
+                                {"id": "gemini-5h", "window": "5h", "remainingFraction": 0.9019, "resetTime": {"seconds": r5_sec}},
+                            ],
+                        }
+                    ]
+                }
+            }
+        )
+        self.assertAlmostEqual(parsed["gemini"]["7d"]["remainingFraction"], 0.6013, places=4)
+        self.assertAlmostEqual(parsed["gemini"]["5h"]["remainingFraction"], 0.9019, places=4)
+        self.assertTrue(parsed["gemini"]["7d"]["resetTime"].endswith("Z"))
+
+        cli_parsed = parse_agy_usage_output(
+            json.dumps(
+                {
+                    "command": {
+                        "data": {
+                            "groups": [
+                                {
+                                    "name": "Gemini Models",
+                                    "buckets": [
+                                        {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.55, "reset_time": utc_iso(r7_sec)},
+                                    ],
+                                }
+                            ]
+                        }
+                    }
+                }
+            )
+        )
+        self.assertAlmostEqual(cli_parsed["gemini"]["7d"]["remainingFraction"], 0.55, places=3)
+        self.assertEqual(cli_parsed["gemini"]["7d"]["source"], "agy_cli")
+
+        self.assertTrue(_is_failover_response(404, {"error": "Not found: /api/v1/client/sync"}))
+        self.assertFalse(_is_failover_response(404, {"error": "Account not found"}))
+
+    def test_baseline_reconciliation_unattributed_and_stale_flags(self) -> None:
+        adm_tok, dell_id, dell_tok, _ = self._setup_admin_and_dellsin()
+        now_ts = time.time()
+        r5 = utc_iso(now_ts + 4 * 3600)
+
+        # Seed Google 5h at 90% remaining (10% used -> 10% baseline)
+        _http(
+            "POST",
+            f"{self.base}/api/v1/client/sync",
+            {
+                "deviceId": "dev_adm",
+                "lsSnapshot": {"googleEmail": "owner@gmail.com", "buckets": {"gemini": {"5h": {"remainingFraction": 0.90, "resetTime": r5}}}},
+            },
+            headers={"X-Account-Token": adm_tok},
+        )
+        # Send inflated clientDelta (15% > actual server drop 2%) -> must cap to 2% and reconcile baseline exactly!
+        _http(
+            "POST",
+            f"{self.base}/api/v1/client/sync",
+            {
+                "deviceId": "dev_d1",
+                "isTurnSync": True,
+                "clientDeltas": {"gemini": {"5h": 15.0}},
+                "clientPreTs": now_ts - 10,
+                "lsSnapshot": {"googleEmail": "owner@gmail.com", "buckets": {"gemini": {"5h": {"remainingFraction": 0.88, "resetTime": r5}}}},
+            },
+            headers={"X-Account-Token": dell_tok},
+        )
+        _, ov = _http("GET", f"{self.base}/api/v1/admin/overview", headers={"X-Admin-Token": adm_tok})
+        dell_ov = next(a for a in ov["overview"]["accounts"] if a["id"] == dell_id)
+        pool5 = ov["overview"]["familyPool"]["gemini"]["session5h"]
+        sub_g = ov["overview"]["subscription"]["gemini"]
+        self.assertAlmostEqual(dell_ov["gemini"]["session5h"]["planPct"], 2.0, delta=0.1)
+        self.assertAlmostEqual(sub_g["initialBaseline5hPct"], 10.0, delta=0.1)
+        self.assertAlmostEqual(pool5["sumAccountsPlanPct"], 2.0, delta=0.1)
+        self.assertAlmostEqual(pool5["unattributedPlanPct"], 10.0, delta=0.1)
+        self.assertFalse(pool5["stale"])
+
+        # Clear usage with null -> shifts 2% into baseline without losing it
+        c, su = _http(
+            "POST",
+            f"{self.base}/api/v1/admin/accounts/{dell_id}/set-usage",
+            {"gemini5hPlanPct": None, "rebalance": False},
+            headers={"X-Admin-Token": adm_tok},
+        )
+        self.assertEqual(c, 200)
+        self.assertAlmostEqual(su["overview"]["subscription"]["gemini"]["initialBaseline5hPct"], 12.0, delta=0.1)
+
 
 if __name__ == "__main__":
     unittest.main()
