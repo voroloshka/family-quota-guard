@@ -140,7 +140,13 @@ def main() -> int:
         if src.exists():
             shutil.copy2(src, DIST_DIR / name)
 
-    # 6. Build clean source archive (dist/family-quota-guard-src.zip)
+    # 6. Write SHA-256 checksum for verified remote auto-updates
+    import hashlib
+    plugin_sha = hashlib.sha256(plugin_zip.read_bytes()).hexdigest().lower()
+    sha_file = DIST_DIR / "family-quota-guard.zip.sha256"
+    sha_file.write_text(f"{plugin_sha}  family-quota-guard.zip\n", encoding="utf-8")
+
+    # 7. Build clean source archive (dist/family-quota-guard-src.zip)
     src_zip = DIST_DIR / "family-quota-guard-src.zip"
     if src_zip.exists():
         src_zip.unlink()
@@ -150,7 +156,8 @@ def main() -> int:
             if src.exists():
                 _add_path_to_zip(zf, src, Path(item), allow_dist=False)
 
-    print(f"[+] Built {plugin_zip} ({plugin_zip.stat().st_size} bytes)")
+    print(f"[+] Built {plugin_zip} ({plugin_zip.stat().st_size} bytes, sha256={plugin_sha})")
+    print(f"[+] Wrote {sha_file}")
     print(f"[+] Built {src_zip} ({src_zip.stat().st_size} bytes)")
     return 0
 

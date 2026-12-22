@@ -181,6 +181,15 @@ def _sync_after_turn(data_dir: Path, payload: dict[str, Any], *, is_stop: bool) 
     # Only advance baseline once server acknowledged the sync; on timeout/offline keep baseline so delta is retried
     if isinstance(sync_res, dict) and sync_res.get("online"):
         _save_pre_turn_snapshot(data_dir, conv_id, post_snap)
+        if is_stop:
+            upd = sync_res.get("updateStatus") if isinstance(sync_res.get("updateStatus"), dict) else {}
+            conn = sync_res.get("connection") if isinstance(sync_res.get("connection"), dict) else {}
+            if upd.get("updateAvailable") and conn.get("autoUpdate") is not False:
+                try:
+                    from shared.updater import spawn_background_update
+                    spawn_background_update(data_dir, PLUGIN_ROOT)
+                except Exception:
+                    pass
     return {}
 
 

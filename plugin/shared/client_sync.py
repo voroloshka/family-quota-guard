@@ -44,7 +44,17 @@ from shared.quota_core import (  # noqa: E402
     utc_iso,
 )
 
-PLUGIN_VERSION = "4.0.0"
+def _read_plugin_version() -> str:
+    try:
+        obj = json.loads((PLUGIN_ROOT / "plugin.json").read_text(encoding="utf-8"))
+        if isinstance(obj, dict) and str(obj.get("version") or "").strip():
+            return str(obj["version"]).strip().lstrip("vV")
+    except Exception:
+        pass
+    return "4.1.0"
+
+
+PLUGIN_VERSION = _read_plugin_version()
 DEFAULT_PRIMARY_URL = "https://family-quota-guard.bc1aude4mee.workers.dev"
 DEFAULT_BACKUP_URL = "https://family-quota-guard.b14meequota.workers.dev"
 
@@ -1263,6 +1273,12 @@ def sync_with_server(
                 active_url = redir
                 primary_url = redir
                 backup_url = cfg["backupServerUrl"]
+            if isinstance(resp.get("pluginUpdate"), dict):
+                try:
+                    from shared.updater import save_pending_update
+                    save_pending_update(data_dir, resp["pluginUpdate"])
+                except Exception:
+                    pass
             if isinstance(account_data, dict):
                 atomic_write_json(
                     cache_path,
@@ -1300,6 +1316,12 @@ def sync_with_server(
         else:
             decision = {"action": "allow"}
 
+    try:
+        from shared.updater import get_update_status
+        update_status = get_update_status(data_dir, PLUGIN_ROOT)
+    except Exception:
+        update_status = {"installedVersion": PLUGIN_VERSION, "updateAvailable": False}
+
     return {
         "generatedAt": utc_iso(),
         "online": online,
@@ -1309,6 +1331,7 @@ def sync_with_server(
         "decision": decision,
         "lsSnapshot": ls_snapshot,
         "device": dev,
+        "updateStatus": update_status,
         "connection": {
             "serverUrl": active_url,
             "primaryServerUrl": primary_url,
@@ -1318,6 +1341,8 @@ def sync_with_server(
             "hasAccountToken": bool(account_token),
             "hasStoredAdminToken": bool(str(cfg.get("adminToken") or "").strip()),
             "offlineBehavior": offline_behavior,
+            "autoUpdate": cfg.get("autoUpdate") is not False,
+            "pluginVersion": PLUGIN_VERSION,
             "deviceId": dev["deviceId"],
             "deviceName": dev["deviceName"],
             "lsConnected": bool(ls_snapshot),

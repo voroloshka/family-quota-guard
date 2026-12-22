@@ -25,9 +25,11 @@ import {
 } from "./quota_core.js";
 import { WEB_ADMIN_HTML } from "./web_admin_html.js";
 
-const APP_VERSION = "4.0.0";
+const APP_VERSION = "4.1.0";
 const STATE_CACHE_TTL_SEC = 60.0;
 const MIRROR_MIN_INTERVAL_SEC = 60.0;
+const ALLOWED_PLUGIN_UPDATE_PREFIX = "https://github.com/voroloshka/family-quota-guard/releases/";
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
@@ -214,6 +216,40 @@ function defaultDefaults() {
   };
 }
 
+function defaultPluginUpdate() {
+  return {
+    enabled: false,
+    latestVersion: "",
+    downloadUrl: "",
+    sha256: "",
+    notes: "",
+    updatedAt: null,
+  };
+}
+
+function normalizePluginUpdate(raw, prev = null) {
+  const cur = { ...defaultPluginUpdate(), ...(prev && typeof prev === "object" ? prev : {}) };
+  if ("enabled" in raw) cur.enabled = Boolean(raw.enabled);
+  if ("latestVersion" in raw) cur.latestVersion = String(raw.latestVersion || "").trim().replace(/^v/i, "");
+  if ("downloadUrl" in raw) {
+    const url = String(raw.downloadUrl || "").trim();
+    if (url && !url.startsWith(ALLOWED_PLUGIN_UPDATE_PREFIX)) {
+      throw new Error("downloadUrl must start with https://github.com/voroloshka/family-quota-guard/releases/");
+    }
+    cur.downloadUrl = url;
+  }
+  if ("sha256" in raw) {
+    const sha = String(raw.sha256 || "").trim().toLowerCase();
+    if (sha && !SHA256_HEX_RE.test(sha)) {
+      throw new Error("sha256 must be 64 lowercase hex characters");
+    }
+    cur.sha256 = sha;
+  }
+  if ("notes" in raw) cur.notes = String(raw.notes || "").trim().slice(0, 500);
+  cur.updatedAt = utcIso();
+  return cur;
+}
+
 function defaultCluster() {
   return {
     backupServerUrl: "",
@@ -222,6 +258,7 @@ function defaultCluster() {
     lastMirrorAt: null,
     lastMirrorTs: 0,
     lastMirrorStatus: "",
+    pluginUpdate: defaultPluginUpdate(),
   };
 }
 
@@ -641,12 +678,14 @@ function buildAccountView(state, accRow, nowSec) {
 }
 
 function publicClusterInfo(cluster) {
+  const pu = { ...defaultPluginUpdate(), ...(cluster?.pluginUpdate && typeof cluster.pluginUpdate === "object" ? cluster.pluginUpdate : {}) };
   return {
     backupServerUrl: String(cluster?.backupServerUrl || ""),
     hasBackupSecret: Boolean(cluster?.backupSyncSecret),
     redirectServerUrl: String(cluster?.redirectServerUrl || ""),
     lastMirrorAt: cluster?.lastMirrorAt || null,
     lastMirrorStatus: String(cluster?.lastMirrorStatus || ""),
+    pluginUpdate: pu,
   };
 }
 
@@ -1403,6 +1442,7 @@ export default {
             defaults: curState.defaults,
             redirectServerUrl: String(curState.cluster?.redirectServerUrl || ""),
             backupServerUrl: String(curState.cluster?.backupServerUrl || ""),
+            pluginUpdate: publicClusterInfo(curState.cluster).pluginUpdate,
           });
         }
 
@@ -1663,10 +1703,19 @@ export default {
           if ("redirectServerUrl" in body) {
             state.cluster.redirectServerUrl = String(body.redirectServerUrl || "").trim().replace(/\/+$/, "");
           }
+          if (body.pluginUpdate && typeof body.pluginUpdate === "object") {
+            try {
+              state.cluster.pluginUpdate = normalizePluginUpdate(body.pluginUpdate, state.cluster.pluginUpdate);
+            } catch (e) {
+              return jsonResponse(400, { error: String(e?.message || e) });
+            }
+          }
           await setSetting(db, "cluster", state.cluster);
           await logAudit(db, "admin", "cluster_updated", {
             backupServerUrl: state.cluster.backupServerUrl,
             redirectServerUrl: state.cluster.redirectServerUrl,
+            pluginUpdateVersion: state.cluster.pluginUpdate?.latestVersion || "",
+            pluginUpdateEnabled: Boolean(state.cluster.pluginUpdate?.enabled),
           });
           let mirrorResult = null;
           if (body.syncNow && state.cluster.backupServerUrl) {
@@ -1678,6 +1727,70 @@ export default {
             mirrorResult,
             overview: await buildAdminOverview(db, state),
           });
+        }
+
+        if (method === "POST" && path === "/api/v1/admin/plugin-update/from-github") {
+          const body = await readJsonBody(request).catch(() => ({}));
+          try {
+            const relResp = await fetch("https://api.github.com/repos/voroloshka/family-quota-guard/releases/latest", {
+              headers: {
+                Accept: "application/vnd.github+json",
+                "User-Agent": `FamilyQuotaGuard/${APP_VERSION}`,
+              },
+            });
+            if (!relResp.ok) {
+              return jsonResponse(400, { error: `GitHub API HTTP ${relResp.status}` });
+            }
+            const rel = await relResp.json();
+            const tag = String(rel.tag_name || "").trim().replace(/^v/i, "");
+            const assets = Array.isArray(rel.assets) ? rel.assets : [];
+            const zipAsset = assets.find((a) => a && a.name === "family-quota-guard.zip");
+            if (!tag || !zipAsset || !zipAsset.browser_download_url) {
+              return jsonResponse(400, { error: "В последнем релизе GitHub нет family-quota-guard.zip" });
+            }
+            let sha = "";
+            const digest = String(zipAsset.digest || "").trim().toLowerCase();
+            if (digest.startsWith("sha256:") && SHA256_HEX_RE.test(digest.slice(7))) {
+              sha = digest.slice(7);
+            }
+            if (!sha) {
+              const shaAsset = assets.find((a) => a && a.name === "family-quota-guard.zip.sha256");
+              if (shaAsset && shaAsset.browser_download_url) {
+                const sResp = await fetch(String(shaAsset.browser_download_url), {
+                  headers: { "User-Agent": `FamilyQuotaGuard/${APP_VERSION}` },
+                });
+                if (sResp.ok) {
+                  sha = String((await sResp.text()) || "").trim().split(/\s+/)[0].toLowerCase();
+                }
+              }
+            }
+            if (!SHA256_HEX_RE.test(sha)) {
+              return jsonResponse(400, { error: "В релизе отсутствует валидный SHA-256 (family-quota-guard.zip.sha256)" });
+            }
+            state.cluster.pluginUpdate = normalizePluginUpdate(
+              {
+                enabled: body.enabled !== false,
+                latestVersion: tag,
+                downloadUrl: String(zipAsset.browser_download_url),
+                sha256: sha,
+                notes: String(rel.name || `v${tag}`).slice(0, 200),
+              },
+              state.cluster.pluginUpdate
+            );
+            await setSetting(db, "cluster", state.cluster);
+            await logAudit(db, "admin", "plugin_update_published", {
+              version: tag,
+              enabled: state.cluster.pluginUpdate.enabled,
+            });
+            scheduleMirror(ctx, db, env, state);
+            return jsonResponse(200, {
+              ok: true,
+              cluster: publicClusterInfo(state.cluster),
+              overview: await buildAdminOverview(db, state),
+            });
+          } catch (e) {
+            return jsonResponse(400, { error: `Не удалось получить релиз с GitHub: ${String(e?.message || e)}` });
+          }
         }
 
         if (method === "POST" && path === "/api/v1/admin/pull-from-server") {

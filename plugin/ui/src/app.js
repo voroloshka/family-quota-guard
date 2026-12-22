@@ -7,7 +7,7 @@ import {
 const DEFAULT_PRIMARY_URL = "https://family-quota-guard.bc1aude4mee.workers.dev";
 const DEFAULT_BACKUP_URL = "https://family-quota-guard.b14meequota.workers.dev";
 
-const app = new App({ name: "Family Quota Guard", version: "4.0.0" }, {});
+const app = new App({ name: "Family Quota Guard", version: "4.1.0" }, {});
 
 const state = {
   tab: "member",
@@ -348,21 +348,31 @@ function renderAdminTab() {
         </div>
       </div>
     </div>
+
+    <div class="card">
+      <div class="card-title">Дистанционное обновление плагина (v4.1+)</div>
+      <div class="sub mb8">${cl.pluginUpdate?.latestVersion ? `Целевая версия: <strong>v${esc(cl.pluginUpdate.latestVersion)}</strong> · ${cl.pluginUpdate.enabled ? "Раздаётся всем" : "На паузе"} · SHA: <code>${esc((cl.pluginUpdate.sha256||"—").slice(0,12))}…</code>` : "Ещё не опубликовано — нажмите кнопку ниже."}</div>
+      <div class="row" style="gap:6px;flex-wrap:wrap">
+        <button class="btn sm primary" id="puPublishBtn">Выкатить свежий релиз с GitHub</button>
+        <button class="btn sm" id="puToggleBtn">${cl.pluginUpdate?.enabled ? "Пауза" : "Включить"}</button>
+      </div>
+    </div>
   `;
 }
 
 function renderSetupTab() {
   const conn = state.snapshot?.connection || {};
+  const upd = state.snapshot?.updateStatus || {};
   const primaryUrl = conn.primaryServerUrl || conn.serverUrl || DEFAULT_PRIMARY_URL;
   const backupUrl = conn.backupServerUrl || DEFAULT_BACKUP_URL;
   return `
     <div class="card">
       <div class="card-title">${conn.login ? `Вход выполнен: @${esc(conn.login)}` : "Вход по логину и паролю"}</div>
-      <div class="sub mb8">Активный сервер: <code>${esc(conn.serverUrl || primaryUrl)}</code></div>
+      <div class="sub mb8">Активный сервер: <code>${esc(conn.serverUrl || primaryUrl)}</code> · Версия: <strong>v${esc(conn.pluginVersion || upd.installedVersion || "4.1.0")}</strong></div>
       <div class="mb8"><label>Логин</label><input id="loginUserIn" value="${esc(conn.login || "")}" placeholder="Например: admin или dellsin" /></div>
       <div class="mb8"><label>Пароль</label><input id="loginPassIn" type="password" placeholder="Введите пароль" /></div>
       <details class="mb8">
-        <summary class="sub">Серверы (Основной + 1 Резервный)</summary>
+        <summary class="sub">Серверы (Основной + 1 Резервный) и обновления</summary>
         <div class="mt6 mb8"><label>Основной сервер</label><input id="cfgUrl" value="${esc(primaryUrl)}" /></div>
         <div class="mb8"><label>Резервный сервер</label><input id="cfgBackup" value="${esc(backupUrl)}" /></div>
         <div class="mb8">
@@ -372,6 +382,10 @@ function renderSetupTab() {
             <option value="fail_closed" ${conn.offlineBehavior==="fail_closed"?"selected":""}>Блокировать</option>
             <option value="fail_open" ${conn.offlineBehavior==="fail_open"?"selected":""}>Разрешать</option>
           </select>
+        </div>
+        <div class="row between mb8">
+          <label style="margin:0"><input type="checkbox" id="cfgAutoUpdate" ${conn.autoUpdate!==false?"checked":""} /> Автообновление по команде админа</label>
+          <button class="btn sm" id="updNowBtn">${upd.updateAvailable ? `Обновить до v${esc(upd.latestVersion)}` : "Проверить обновление"}</button>
         </div>
       </details>
       <div class="row between">
@@ -386,17 +400,25 @@ function renderSetupTab() {
 function render() {
   const root = document.getElementById("root");
   const online = Boolean(state.snapshot?.online);
+  const upd = state.snapshot?.updateStatus || {};
+  const conn = state.snapshot?.connection || {};
   let body = "";
   if (state.tab === "member") body = renderMemberTab();
   else if (state.tab === "admin") body = renderAdminTab();
   else body = renderSetupTab();
+
+  const updBanner = upd.restartRequired
+    ? `<div class="card" style="border-color:#22c55e;color:#22c55e">Плагин обновлён до <strong>v${esc(upd.installedVersion)}</strong> — перезапустите Antigravity, чтобы применить новый UI.</div>`
+    : (upd.updateAvailable
+      ? `<div class="card row between" style="border-color:#eab308"><span>Доступно обновление <strong>v${esc(upd.latestVersion)}</strong> (сейчас v${esc(upd.installedVersion)})</span><button class="btn sm primary" id="updBannerBtn">Обновить</button></div>`
+      : "");
 
   root.innerHTML = `
     <div class="header">
       <div class="title-wrap">
         <span class="pulse ${online ? "" : "off"}"></span>
         <div>
-          <div class="title">Family Quota Guard v4.0</div>
+          <div class="title">Family Quota Guard v${esc(conn.pluginVersion || "4.1.0")}</div>
           <div class="sub">${online ? "Google Live · на связи" : "Офлайн / не выполнен вход"}</div>
         </div>
       </div>
@@ -411,6 +433,7 @@ function render() {
       <button class="tab ${state.tab==="setup"?"active":""}" data-tab="setup">Вход</button>
     </div>
 
+    ${updBanner}
     ${state.errMsg ? `<div class="card" style="border-color:#ef4444;color:#ef4444">${esc(state.errMsg)}</div>` : ""}
     ${state.statusMsg ? `<div class="card" style="border-color:#22c55e;color:#22c55e">${esc(state.statusMsg)}</div>` : ""}
     ${body}
@@ -646,6 +669,61 @@ function render() {
       });
       if (res.overview) state.adminOverview = res.overview;
       state.statusMsg = res.mirrorResult?.ok ? "Резервный сервер синхронизирован" : (res.mirrorResult?.status || "Сохранено");
+      render();
+    };
+  }
+  const doApplyUpdate = async () => {
+    state.statusMsg = "Проверка и загрузка обновления...";
+    state.errMsg = "";
+    render();
+    const res = await callTool("check_and_apply_update", { force: true });
+    if (res.updateStatus && state.snapshot) state.snapshot.updateStatus = res.updateStatus;
+    if (res.updated) {
+      state.statusMsg = `Обновлено до v${res.installedVersion} — перезапустите Antigravity!`;
+      state.errMsg = "";
+    } else if (res.ok) {
+      state.statusMsg = res.skipped === "up_to_date" ? "У вас уже установлена последняя версия" : "Обновление не требуется";
+      state.errMsg = "";
+    } else {
+      state.statusMsg = "";
+      state.errMsg = res.error || "Ошибка обновления";
+    }
+    render();
+  };
+  const updNowBtn = document.getElementById("updNowBtn");
+  if (updNowBtn) updNowBtn.onclick = doApplyUpdate;
+  const updBannerBtn = document.getElementById("updBannerBtn");
+  if (updBannerBtn) updBannerBtn.onclick = doApplyUpdate;
+  const cfgAutoUpdate = document.getElementById("cfgAutoUpdate");
+  if (cfgAutoUpdate) {
+    cfgAutoUpdate.onchange = async () => {
+      const res = await callTool("save_client_config", { autoUpdate: cfgAutoUpdate.checked });
+      if (res?.generatedAt) state.snapshot = res;
+      state.statusMsg = cfgAutoUpdate.checked ? "Автообновление включено" : "Автообновление выключено";
+      render();
+    };
+  }
+  const puPublishBtn = document.getElementById("puPublishBtn");
+  if (puPublishBtn) {
+    puPublishBtn.onclick = async () => {
+      state.statusMsg = "Загружаю последний релиз с GitHub...";
+      state.errMsg = "";
+      render();
+      const res = await callTool("admin_publish_plugin_update", { enabled: true });
+      if (res.overview) state.adminOverview = res.overview;
+      state.statusMsg = res.ok ? `Обновление v${res.cluster?.pluginUpdate?.latestVersion || ""} опубликовано для всех!` : "";
+      if (!res.ok) state.errMsg = res.error || "Ошибка публикации";
+      render();
+    };
+  }
+  const puToggleBtn = document.getElementById("puToggleBtn");
+  if (puToggleBtn) {
+    puToggleBtn.onclick = async () => {
+      const curEn = Boolean(state.adminOverview?.cluster?.pluginUpdate?.enabled);
+      const res = await callTool("admin_publish_plugin_update", { pluginUpdate: { enabled: !curEn } });
+      if (res.overview) state.adminOverview = res.overview;
+      state.statusMsg = res.ok ? (!curEn ? "Автообновление включено" : "Автообновление на паузе") : "";
+      if (!res.ok) state.errMsg = res.error || "Ошибка";
       render();
     };
   }

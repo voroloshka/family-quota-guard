@@ -1,7 +1,7 @@
 {
   "name": "family-quota-guard",
   "displayName": "Family Quota Guard",
-  "version": "4.0.0",
+  "version": "4.1.0",
   "description": "Контроль и распределение лимитов подписки Google AI Ultra (5x) между аккаунтами семейной группы напрямую по данным Google (Gemini и Claude/GPT) с входом по логину и паролю.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

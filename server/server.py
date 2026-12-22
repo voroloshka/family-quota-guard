@@ -309,6 +309,7 @@ class QuotaRequestHandler(BaseHTTPRequestHandler):
                     "defaults": self.db.get_defaults(),
                     "redirectServerUrl": cl["redirectServerUrl"],
                     "backupServerUrl": cl["backupServerUrl"],
+                    "pluginUpdate": cl.get("pluginUpdate"),
                 },
             )
             return
@@ -492,9 +493,58 @@ class QuotaRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/v1/admin/cluster":
             if not self._require_admin():
                 return
-            self.db.update_cluster(body)
+            try:
+                self.db.update_cluster(body)
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
             mirror_res = self.db.mirror_to_backup(force=True) if body.get("syncNow") else None
             self._send_json(200, {"ok": True, "cluster": self.db.public_cluster(), "mirrorResult": mirror_res, "overview": self.db.build_admin_overview()})
+            return
+
+        if path == "/api/v1/admin/plugin-update/from-github":
+            if not self._require_admin():
+                return
+            try:
+                req = urllib.request.Request(
+                    "https://api.github.com/repos/voroloshka/family-quota-guard/releases/latest",
+                    headers={"Accept": "application/vnd.github+json", "User-Agent": f"FamilyQuotaGuard/{APP_VERSION}"},
+                )
+                with urllib.request.urlopen(req, timeout=12.0) as resp:
+                    rel = json.loads(resp.read().decode("utf-8"))
+                tag = str(rel.get("tag_name") or "").strip().lstrip("vV")
+                assets = rel.get("assets") or []
+                zip_asset = next((a for a in assets if a.get("name") == "family-quota-guard.zip"), None)
+                if not tag or not zip_asset:
+                    raise ValueError("В последнем релизе GitHub нет family-quota-guard.zip")
+                dl_url = str(zip_asset.get("browser_download_url") or "")
+                sha = ""
+                digest = str(zip_asset.get("digest") or "").strip().lower()
+                if digest.startswith("sha256:") and len(digest[7:]) == 64:
+                    sha = digest[7:]
+                if not sha:
+                    sha_asset = next((a for a in assets if a.get("name") == "family-quota-guard.zip.sha256"), None)
+                    if sha_asset and sha_asset.get("browser_download_url"):
+                        sreq = urllib.request.Request(str(sha_asset["browser_download_url"]), headers={"User-Agent": f"FamilyQuotaGuard/{APP_VERSION}"})
+                        with urllib.request.urlopen(sreq, timeout=10.0) as sr:
+                            sha = sr.read().decode("utf-8", errors="ignore").strip().split()[0].lower()
+                if len(sha) != 64:
+                    raise ValueError("В релизе отсутствует валидный SHA-256 (family-quota-guard.zip.sha256)")
+                self.db.update_cluster(
+                    {
+                        "pluginUpdate": {
+                            "enabled": bool(body.get("enabled", True)),
+                            "latestVersion": tag,
+                            "downloadUrl": dl_url,
+                            "sha256": sha,
+                            "notes": str(rel.get("name") or f"v{tag}")[:200],
+                        }
+                    }
+                )
+                self.db.schedule_mirror()
+                self._send_json(200, {"ok": True, "cluster": self.db.public_cluster(), "overview": self.db.build_admin_overview()})
+            except Exception as exc:
+                self._send_json(400, {"error": f"Не удалось получить релиз с GitHub: {exc}"})
             return
 
         if path.startswith("/api/v1/admin/accounts/"):

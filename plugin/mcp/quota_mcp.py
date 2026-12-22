@@ -63,6 +63,7 @@ def _sync_and_fetch_member(force_ls: bool = False) -> dict[str, Any]:
         "account": res.get("account"),
         "lsSnapshot": res.get("lsSnapshot"),
         "device": res.get("device"),
+        "updateStatus": res.get("updateStatus"),
     }
 
 
@@ -174,15 +175,41 @@ TOOLS_SPEC = [
     {
         "name": "save_client_config",
         "title": "Save Client Config",
-        "description": "App-only: update serverUrl, backupServerUrl, offlineBehavior.",
+        "description": "App-only: update serverUrl, backupServerUrl, offlineBehavior, autoUpdate.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "serverUrl": {"type": "string"},
                 "backupServerUrl": {"type": "string"},
                 "offlineBehavior": {"type": "string", "enum": ["use_cache", "fail_closed", "fail_open"]},
+                "autoUpdate": {"type": "boolean"},
             },
             "additionalProperties": False,
+        },
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "check_and_apply_update",
+        "title": "Check And Apply Plugin Update",
+        "description": "App-only: download, SHA-256 verify, and apply pending remote plugin update.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"force": {"type": "boolean"}},
+            "additionalProperties": False,
+        },
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "admin_publish_plugin_update",
+        "title": "Admin Publish Plugin Update",
+        "description": "App-only: fetch latest GitHub release + SHA-256 and broadcast update to all clients.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "adminToken": {"type": "string"},
+                "enabled": {"type": "boolean"},
+            },
+            "additionalProperties": True,
         },
         "_meta": {"ui": {"visibility": ["app"]}},
     },
@@ -465,9 +492,33 @@ def handle_message(msg: dict[str, Any]) -> None:
                     cfg.pop("backupServerUrl", None)
             if "offlineBehavior" in args:
                 cfg["offlineBehavior"] = str(args["offlineBehavior"])
+            if "autoUpdate" in args:
+                cfg["autoUpdate"] = bool(args["autoUpdate"])
             cfg.pop("fallbackServers", None)
             _save_config(cfg)
             _reply(req_id, _tool_ok("saved", _sync_and_fetch_member(force_ls=False)))
+            return
+
+        if name == "check_and_apply_update":
+            from shared.updater import apply_update_from_manifest, get_update_status
+            from shared.client_sync import load_json
+            manifest = load_json(DATA_DIR / "pending-update.json", None)
+            if not isinstance(manifest, dict):
+                _sync_and_fetch_member(force_ls=False)
+                manifest = load_json(DATA_DIR / "pending-update.json", None)
+            if not isinstance(manifest, dict):
+                _reply(req_id, _tool_ok("Нет опубликованных обновлений на сервере.", {"ok": False, "error": "no_manifest", "updateStatus": get_update_status(DATA_DIR, PLUGIN_ROOT)}))
+                return
+            upd_res = apply_update_from_manifest(DATA_DIR, PLUGIN_ROOT, manifest, force=bool(args.get("force", True)))
+            _reply(req_id, _tool_ok("Обновлено — перезапустите Antigravity" if upd_res.get("updated") else str(upd_res.get("error") or upd_res.get("skipped") or "ok"), {**upd_res, "updateStatus": get_update_status(DATA_DIR, PLUGIN_ROOT)}))
+            return
+
+        if name == "admin_publish_plugin_update":
+            if "pluginUpdate" in args and isinstance(args["pluginUpdate"], dict):
+                code, resp = _admin_req("PATCH", "/api/v1/admin/cluster", args, {"pluginUpdate": args["pluginUpdate"]})
+            else:
+                code, resp = _admin_req("POST", "/api/v1/admin/plugin-update/from-github", args, {"enabled": bool(args.get("enabled", True))}, timeout=15.0)
+            _reply(req_id, _tool_ok("ok" if code == 200 else "err", {"ok": code == 200, **resp}))
             return
 
         if name == "calibrate_quota":

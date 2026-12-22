@@ -142,6 +142,42 @@ def default_defaults() -> dict[str, Any]:
     }
 
 
+ALLOWED_PLUGIN_UPDATE_PREFIX = "https://github.com/voroloshka/family-quota-guard/releases/"
+
+
+def default_plugin_update() -> dict[str, Any]:
+    return {
+        "enabled": False,
+        "latestVersion": "",
+        "downloadUrl": "",
+        "sha256": "",
+        "notes": "",
+        "updatedAt": None,
+    }
+
+
+def normalize_plugin_update(raw: dict[str, Any], prev: dict[str, Any] | None = None) -> dict[str, Any]:
+    cur = {**default_plugin_update(), **(prev if isinstance(prev, dict) else {})}
+    if "enabled" in raw:
+        cur["enabled"] = bool(raw["enabled"])
+    if "latestVersion" in raw:
+        cur["latestVersion"] = str(raw["latestVersion"] or "").strip().lstrip("vV")
+    if "downloadUrl" in raw:
+        url = str(raw["downloadUrl"] or "").strip()
+        if url and not url.startswith(ALLOWED_PLUGIN_UPDATE_PREFIX):
+            raise ValueError("downloadUrl must start with https://github.com/voroloshka/family-quota-guard/releases/")
+        cur["downloadUrl"] = url
+    if "sha256" in raw:
+        sha = str(raw["sha256"] or "").strip().lower()
+        if sha and (len(sha) != 64 or any(ch not in "0123456789abcdef" for ch in sha)):
+            raise ValueError("sha256 must be 64 lowercase hex characters")
+        cur["sha256"] = sha
+    if "notes" in raw:
+        cur["notes"] = str(raw["notes"] or "").strip()[:500]
+    cur["updatedAt"] = utc_iso()
+    return cur
+
+
 def default_cluster() -> dict[str, Any]:
     return {
         "backupServerUrl": "",
@@ -150,6 +186,7 @@ def default_cluster() -> dict[str, Any]:
         "lastMirrorAt": None,
         "lastMirrorTs": 0.0,
         "lastMirrorStatus": "",
+        "pluginUpdate": default_plugin_update(),
     }
 
 
@@ -371,12 +408,14 @@ class QuotaDatabase:
 
     def public_cluster(self) -> dict[str, Any]:
         c = self.get_cluster()
+        pu = {**default_plugin_update(), **(c.get("pluginUpdate") if isinstance(c.get("pluginUpdate"), dict) else {})}
         return {
             "backupServerUrl": str(c.get("backupServerUrl") or ""),
             "hasBackupSecret": bool(c.get("backupSyncSecret")),
             "redirectServerUrl": str(c.get("redirectServerUrl") or ""),
             "lastMirrorAt": c.get("lastMirrorAt"),
             "lastMirrorStatus": str(c.get("lastMirrorStatus") or ""),
+            "pluginUpdate": pu,
         }
 
     def needs_admin_setup(self) -> bool:
@@ -1410,6 +1449,8 @@ class QuotaDatabase:
                 cl["backupSyncSecret"] = str(body["backupSyncSecret"]).strip()
             if "redirectServerUrl" in body:
                 cl["redirectServerUrl"] = str(body.get("redirectServerUrl") or "").strip().rstrip("/")
+            if "pluginUpdate" in body and isinstance(body["pluginUpdate"], dict):
+                cl["pluginUpdate"] = normalize_plugin_update(body["pluginUpdate"], cl.get("pluginUpdate"))
             self._set_setting("cluster", cl)
             self._log_audit("admin", "cluster_updated", {"backupServerUrl": cl["backupServerUrl"], "redirectServerUrl": cl["redirectServerUrl"]})
             self._conn.commit()

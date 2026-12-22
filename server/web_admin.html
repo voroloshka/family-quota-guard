@@ -178,6 +178,17 @@
           <div class="code" id="vmCmdBox">sudo bash server/install-linux.sh --port 8787 --import-from https://family-quota-guard.bc1aude4mee.workers.dev</div>
         </div>
       </div>
+
+      <div class="card" style="margin-top:12px">
+        <h2>Дистанционное обновление плагина (v4.1+)</h2>
+        <p class="muted" style="margin-bottom:10px">Клиенты с версией <code>4.1.0+</code> при завершении хода проверяют целевую версию с сервера, скачивают архив с GitHub Releases, проверяют <code>SHA-256</code> и обновляются в фоне (с бэкапом и сохранением настроек).</p>
+        <div class="muted" id="puStatusText" style="margin-bottom:10px">Загрузка...</div>
+        <div class="row" style="gap:8px;flex-wrap:wrap">
+          <button class="btn primary" onclick="publishUpdateFromGithub(true)">Выкатить свежий релиз с GitHub всем</button>
+          <button class="btn" onclick="togglePluginAutoUpdate(false)">Приостановить автообновление</button>
+          <button class="btn" onclick="togglePluginAutoUpdate(true)">Включить автообновление</button>
+        </div>
+      </div>
     </div>
 
     <div id="tab-settings" class="hidden">
@@ -382,10 +393,16 @@ function renderAll() {
     </div>`;
   }).join('');
 
+  const pu = cl.pluginUpdate || {};
+  const targetVer = pu.latestVersion || '';
   document.getElementById('accountsBody').innerHTML = (ov.accounts || []).map(a => {
     const g5 = a.gemini.session5h, g7 = a.gemini.weekly7d, c5 = a.claudeGpt.session5h, c7 = a.claudeGpt.weekly7d;
     const devs = a.devices || [];
-    const devHtml = devs.length ? devs.map(d => `<span class="badge ${d.enabled?'':'danger'}">${esc(d.deviceName||d.hostname)} (${d.gemini5h?.planPct??0}%/${d.gemini7d?.planPct??0}%)</span>`).join(' ') : '<span class="muted">—</span>';
+    const devHtml = devs.length ? devs.map(d => {
+      const dv = d.pluginVersion ? ` v${esc(d.pluginVersion)}` : '';
+      const outd = targetVer && d.pluginVersion && d.pluginVersion !== targetVer;
+      return `<span class="badge ${!d.enabled?'danger':(outd?'warn':'')}">${esc(d.deviceName||d.hostname)}${dv} (${d.gemini5h?.planPct??0}%/${d.gemini7d?.planPct??0}%)</span>`;
+    }).join(' ') : '<span class="muted">—</span>';
     return `<tr>
       <td><strong>${esc(a.displayName)}</strong> ${a.isAdmin?'<span class="badge">Admin</span>':''} ${!a.enabled?'<span class="badge danger">Пауза</span>':''}<div class="muted">@${esc(a.login||a.id)} ${a.hasPassword?'':'· ⚠ нет пароля'}</div></td>
       <td><div>5ч: <strong>${g5.planPct}%</strong> / ${a.gemini5hPct}% <span class="muted">(${g5.personalPct}%)</span></div><div class="bar-bg"><div class="bar-fill ${barClass(g5.personalPct)}" style="width:${Math.min(100,g5.personalPct)}%"></div></div><div>7д: <strong>${g7.planPct}%</strong> / ${a.gemini7dPct}% <span class="muted">(${g7.personalPct}%)</span></div><div class="bar-bg"><div class="bar-fill ${barClass(g7.personalPct)}" style="width:${Math.min(100,g7.personalPct)}%"></div></div></td>
@@ -399,6 +416,12 @@ function renderAll() {
   document.getElementById('clBackupUrl').value = cl.backupServerUrl || '';
   document.getElementById('clRedirectUrl').value = cl.redirectServerUrl || '';
   document.getElementById('clMirrorStatus').textContent = cl.lastMirrorAt ? `Последнее зеркало: ${cl.lastMirrorStatus || 'ok'} (${cl.lastMirrorAt.slice(0,19).replace('T',' ')} UTC)` : 'Резервное копирование ещё не выполнялось.';
+  const puEl = document.getElementById('puStatusText');
+  if (puEl) {
+    puEl.textContent = pu.latestVersion
+      ? `Целевая версия: v${pu.latestVersion} · ${pu.enabled ? 'АКТИВНО (раздаётся всем)' : 'На паузе'} · SHA-256: ${(pu.sha256||'—').slice(0,16)}…${pu.updatedAt ? ' · ' + pu.updatedAt.slice(0,19).replace('T',' ') + ' UTC' : ''}`
+      : 'Удалённое обновление ещё не опубликовано. Нажмите кнопку ниже, чтобы подтянуть свежий релиз с GitHub.';
+  }
   document.getElementById('vmCmdBox').textContent = `sudo bash server/install-linux.sh --port 8787 --import-from ${location.origin}`;
   document.getElementById('planSelect').value = sub.plan || 'ultra_5x';
   document.getElementById('defShare').value = defs.defaultSharePct ?? 50;
@@ -530,6 +553,17 @@ async function saveCluster(syncNow) {
   state.overview = data.overview; document.getElementById('clBackupSecret').value = ''; renderAll();
   if (syncNow) alert(data.mirrorResult?.ok ? 'Резервный сервер синхронизирован!' : ('Результат зеркалирования: ' + (data.mirrorResult?.status || 'пропущено')));
   else alert('Настройки серверов сохранены');
+}
+async function publishUpdateFromGithub(enabled) {
+  const data = await api('/api/v1/admin/plugin-update/from-github', { method: 'POST', body: JSON.stringify({ enabled }) });
+  state.overview = data.overview; renderAll();
+  const pu = data.cluster?.pluginUpdate || {};
+  alert(`Обновление v${pu.latestVersion} опубликовано для всех клиентов!`);
+}
+async function togglePluginAutoUpdate(enabled) {
+  const data = await api('/api/v1/admin/cluster', { method: 'PATCH', body: JSON.stringify({ pluginUpdate: { enabled } }) });
+  state.overview = data.overview; renderAll();
+  alert(enabled ? 'Автообновление включено' : 'Автообновление поставлено на паузу');
 }
 async function exportBundle() {
   const data = await api('/api/v1/admin/state-bundle');

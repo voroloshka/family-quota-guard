@@ -896,6 +896,119 @@ class TestServerHooksMcpAndClusterV4(unittest.TestCase):
         self.assertEqual(c, 200)
         self.assertAlmostEqual(su["overview"]["subscription"]["gemini"]["initialBaseline5hPct"], 12.0, delta=0.1)
 
+    def test_remote_plugin_updater_and_server_manifest(self) -> None:
+        import hashlib, io, zipfile
+        from plugin.shared.updater import (
+            ALLOWED_DOWNLOAD_PREFIX,
+            apply_update_from_manifest,
+            is_newer_version,
+            safe_extract_zip,
+            validate_update_manifest,
+        )
+
+        # Semver checks
+        self.assertTrue(is_newer_version("4.1.0", "4.0.3"))
+        self.assertFalse(is_newer_version("4.0.3", "4.1.0"))
+        self.assertFalse(is_newer_version("v4.1.0", "4.1.0"))
+
+        # URL allowlist & SHA-256 validation
+        good_url = f"{ALLOWED_DOWNLOAD_PREFIX}download/v4.2.0/family-quota-guard.zip"
+        fake_sha = "a" * 64
+        self.assertTrue(validate_update_manifest({"latestVersion": "4.2.0", "downloadUrl": good_url, "sha256": fake_sha})[0])
+        self.assertFalse(validate_update_manifest({"latestVersion": "4.2.0", "downloadUrl": "https://evil.example/p.zip", "sha256": fake_sha})[0])
+        self.assertFalse(validate_update_manifest({"latestVersion": "4.2.0", "downloadUrl": good_url, "sha256": "short"})[0])
+
+        # Zip-Slip rejection
+        bad_buf = io.BytesIO()
+        with zipfile.ZipFile(bad_buf, "w") as zf:
+            zf.writestr("../escape.txt", "boom")
+        with self.assertRaises(ValueError):
+            safe_extract_zip(bad_buf.getvalue(), Path(self.tmp.name) / "zip_stage")
+
+        # Prepare fake installed plugin and data dir
+        inst = Path(self.tmp.name) / "inst_plugin"
+        pdata = Path(self.tmp.name) / "inst_data"
+        (inst / "shared").mkdir(parents=True)
+        (inst / "hooks").mkdir(parents=True)
+        (inst / "mcp").mkdir(parents=True)
+        pdata.mkdir(parents=True)
+        (inst / "plugin.json").write_text(json.dumps({"name": "family-quota-guard", "version": "4.1.0"}), encoding="utf-8")
+        (inst / "shared" / "client_sync.py").write_text("X = 1\n", encoding="utf-8")
+        (inst / "hooks" / "quota_hook.py").write_text("Y = 1\n", encoding="utf-8")
+        (inst / "mcp" / "quota_mcp.py").write_text("Z = 1\n", encoding="utf-8")
+        (inst / "mcp_config.json").write_text(json.dumps({"localCustomPython": "C:\\Py\\python.exe"}), encoding="utf-8")
+        (inst / "hooks.json").write_text(
+            json.dumps({"g": {"Stop": [{"type": "command", "command": '"C:\\Py\\python.exe" hooks\\quota_hook.py stop'}]}}),
+            encoding="utf-8",
+        )
+        (pdata / "client-config.json").write_text(json.dumps({"login": "dellsin"}), encoding="utf-8")
+
+        def _make_zip(ver: str, sync_code: str) -> bytes:
+            b = io.BytesIO()
+            with zipfile.ZipFile(b, "w") as zf:
+                zf.writestr("plugin.json", json.dumps({"name": "family-quota-guard", "version": ver}))
+                zf.writestr("shared/client_sync.py", sync_code)
+                zf.writestr("hooks/quota_hook.py", "Y = 2\n")
+                zf.writestr("mcp/quota_mcp.py", "Z = 2\n")
+                zf.writestr("mcp_config.json", json.dumps({"localCustomPython": "OVERWRITE_ME"}))
+                zf.writestr("hooks.json", json.dumps({"g": {"Stop": [{"type": "command", "command": "python hooks\\quota_hook.py stop"}]}}))
+            return b.getvalue()
+
+        # SHA mismatch must fail without touching files
+        good_zip = _make_zip("4.2.0", "X = 2\n")
+        good_sha = hashlib.sha256(good_zip).hexdigest()
+        res_bad_sha = apply_update_from_manifest(
+            pdata, inst, {"enabled": True, "latestVersion": "4.2.0", "downloadUrl": good_url, "sha256": "0" * 64},
+            force=True, zip_bytes_override=good_zip,
+        )
+        self.assertFalse(res_bad_sha["ok"])
+        self.assertEqual(json.loads((inst / "plugin.json").read_text(encoding="utf-8"))["version"], "4.1.0")
+
+        # Corrupted Python syntax must roll back cleanly
+        broken_zip = _make_zip("4.2.0", "def broken(:\n")
+        broken_sha = hashlib.sha256(broken_zip).hexdigest()
+        res_broken = apply_update_from_manifest(
+            pdata, inst, {"enabled": True, "latestVersion": "4.2.0", "downloadUrl": good_url, "sha256": broken_sha},
+            force=True, zip_bytes_override=broken_zip,
+        )
+        self.assertFalse(res_broken["ok"])
+        self.assertEqual(json.loads((inst / "plugin.json").read_text(encoding="utf-8"))["version"], "4.1.0")
+        self.assertEqual((inst / "shared" / "client_sync.py").read_text(encoding="utf-8"), "X = 1\n")
+
+        # Valid update applies, preserves mcp_config.json + hooks python prefix + client-config.json
+        res_ok = apply_update_from_manifest(
+            pdata, inst, {"enabled": True, "latestVersion": "4.2.0", "downloadUrl": good_url, "sha256": good_sha},
+            force=True, zip_bytes_override=good_zip,
+        )
+        self.assertTrue(res_ok["ok"], res_ok)
+        self.assertTrue(res_ok["updated"])
+        self.assertTrue(res_ok["restartRequired"])
+        self.assertEqual(json.loads((inst / "plugin.json").read_text(encoding="utf-8"))["version"], "4.2.0")
+        self.assertEqual(json.loads((inst / "mcp_config.json").read_text(encoding="utf-8"))["localCustomPython"], "C:\\Py\\python.exe")
+        hooks_after = json.loads((inst / "hooks.json").read_text(encoding="utf-8"))
+        self.assertIn("C:\\Py\\python.exe", hooks_after["g"]["Stop"][0]["command"])
+        self.assertEqual(json.loads((pdata / "client-config.json").read_text(encoding="utf-8"))["login"], "dellsin")
+
+        # Server API validation & propagation on /api/v1/client/sync
+        adm_tok, _dell_id, dell_tok, _ = self._setup_admin_and_dellsin()
+        c, _ = _http(
+            "PATCH", f"{self.base}/api/v1/admin/cluster",
+            {"pluginUpdate": {"enabled": True, "latestVersion": "4.2.0", "downloadUrl": "https://bad.example/x.zip", "sha256": good_sha}},
+            headers={"X-Admin-Token": adm_tok},
+        )
+        self.assertEqual(c, 400)
+        c, up_ok = _http(
+            "PATCH", f"{self.base}/api/v1/admin/cluster",
+            {"pluginUpdate": {"enabled": True, "latestVersion": "4.2.0", "downloadUrl": good_url, "sha256": good_sha}},
+            headers={"X-Admin-Token": adm_tok},
+        )
+        self.assertEqual(c, 200)
+        self.assertEqual(up_ok["cluster"]["pluginUpdate"]["latestVersion"], "4.2.0")
+        c, sync_r = _http("POST", f"{self.base}/api/v1/client/sync", {"deviceId": "dev_upd_1"}, headers={"X-Account-Token": dell_tok})
+        self.assertEqual(c, 200)
+        self.assertEqual(sync_r["pluginUpdate"]["latestVersion"], "4.2.0")
+        self.assertTrue(sync_r["pluginUpdate"]["enabled"])
+
 
 if __name__ == "__main__":
     unittest.main()
