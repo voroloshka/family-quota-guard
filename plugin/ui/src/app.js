@@ -12,7 +12,7 @@ const MODE_RU = {
   warn_only: "Предупреждения",
 };
 
-const app = new App({ name: "Family Quota Guard", version: "5.0.0" }, {});
+const app = new App({ name: "Family Quota Guard", version: "5.0.1" }, {});
 
 const S = {
   tab: "member",
@@ -266,7 +266,7 @@ function renderAdminView() {
 function renderLoginView() {
   const conn = S.ui?.connection || {};
   return `<div class="card" style="max-width:420px;margin:20px auto">
-    <div class="brand" style="margin-bottom:10px"><span class="logo">Q</span><div><div>Family Quota Guard v5.0</div><div class="muted">0% расхода подписки Agy · Real-time</div></div></div>
+    <div class="brand" style="margin-bottom:10px"><span class="logo">Q</span><div><div>Family Quota Guard v5.0.1</div><div class="muted">0% расхода подписки Agy · Real-time</div></div></div>
     <div class="tabs">
       <button class="tab ${S.loginMode === "invite" ? "active" : ""}" data-lm="invite">Код FQG-XXXX</button>
       <button class="tab ${S.loginMode === "password" ? "active" : ""}" data-lm="password">Логин и пароль</button>
@@ -288,7 +288,7 @@ function render() {
     return;
   }
   const conn = S.ui.connection || {};
-  if (!conn.login && !S.ui.configured) {
+  if (!S.ui.configured) {
     root.innerHTML = renderLoginView();
     bind();
     return;
@@ -489,7 +489,10 @@ app.ontoolresult = (result) => {
 
 // Local 1.5s refresh (0 Cloudflare traffic — reads local-state.json written by sync daemon!)
 setInterval(() => {
-  if (!S.distPool && !S.editId && !S.showAdd && S.tab !== "admin") {
+  const onLogin = !S.ui || !S.ui.configured;
+  const ae = document.activeElement;
+  const isTyping = ae && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA" || ae.tagName === "SELECT");
+  if (!onLogin && !isTyping && !S.distPool && !S.editId && !S.showAdd && S.tab !== "admin") {
     refreshLocal();
   }
 }, 1500);

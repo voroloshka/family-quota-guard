@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-PLUGIN_VERSION = "5.0.0"
+PLUGIN_VERSION = "5.0.1"
 DEFAULT_SERVER_URL = "https://family-quota-guard.bc1aude4mee.workers.dev"
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 

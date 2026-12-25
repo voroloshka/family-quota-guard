@@ -1,7 +1,7 @@
 {
   "name": "family-quota-guard",
   "displayName": "Family Quota Guard",
-  "version": "5.0.0",
+  "version": "5.0.1",
   "description": "Точный контроль семейных лимитов Google AI Ultra / Pro / Team напрямую по данным Agy (0% расхода подписки, WebSocket Live, SQLite Durable Object, вход по коду FQG-XXXX).",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
