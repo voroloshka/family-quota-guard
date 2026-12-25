@@ -1,12 +1,12 @@
 {
   "name": "family-quota-guard",
   "displayName": "Family Quota Guard",
-  "version": "4.1.0",
-  "description": "Контроль и распределение лимитов подписки Google AI Ultra (5x) между аккаунтами семейной группы напрямую по данным Google (Gemini и Claude/GPT) с входом по логину и паролю.",
+  "version": "5.0.0",
+  "description": "Точный контроль семейных лимитов Google AI Ultra / Pro / Team напрямую по данным Agy (0% расхода подписки, WebSocket Live, SQLite Durable Object, вход по коду FQG-XXXX).",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "Открой Family Quota Guard (проверить мои лимиты Gemini и Claude)",
-    "Открой админ-панель Family Quota Guard для управления квотами и серверами",
-    "Откалибруй реальный остаток подписки Ultra 5x в Family Quota Guard"
+    "Открой Family Quota Guard (посмотреть квоты Gemini и Claude)",
+    "Открой админ-панель Family Quota Guard",
+    "Сверить баланс квот Family Quota Guard с Agy"
   ]
 }

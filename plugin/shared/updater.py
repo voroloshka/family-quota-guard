@@ -57,6 +57,7 @@ MANAGED_ENTRIES = (
     "hooks",
     "mcp",
     "scripts",
+    "sidecars",
     "ui/dist/app.html",
 )
 
@@ -265,7 +266,10 @@ def _copy_entry(src: Path, dst: Path) -> None:
 
 def _verify_python_syntax(plugin_root: Path) -> None:
     for rel in (
-        "shared/quota_core.py",
+        "shared/common.py",
+        "shared/ls_sensor.py",
+        "shared/ws_client.py",
+        "shared/sync_daemon.py",
         "shared/client_sync.py",
         "shared/updater.py",
         "hooks/quota_hook.py",

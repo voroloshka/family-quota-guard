@@ -1,9 +1,16 @@
-﻿name = "family-quota-guard"
+name = "family-quota-guard"
 main = "src/index.js"
 compatibility_date = "2026-01-01"
 
-[[d1_databases]]
-binding = "DB"
-database_name = "family-quota-guard-db"
-database_id = "9a382ab1-7cbd-48e5-b4d0-cf743392b2aa"
+[[durable_objects.bindings]]
+name = "HUB"
+class_name = "FamilyQuotaHub"
 
+[[migrations]]
+tag = "v5_sqlite_hub"
+new_sqlite_classes = ["FamilyQuotaHub"]
+
+[[d1_databases]]
+binding = "LEGACY_DB"
+database_name = "family-quota-guard-db"
+database_id = "3ac3b2d8-6b1d-4df1-9416-47912bb0662a"

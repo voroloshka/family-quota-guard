@@ -4,16 +4,7 @@
       {
         "type": "command",
         "command": "python hooks\\quota_hook.py pre_invocation",
-        "timeout": 8
-      }
-    ]
-  },
-  "family-quota-guard-post-invocation": {
-    "PostInvocation": [
-      {
-        "type": "command",
-        "command": "python hooks\\quota_hook.py post_invocation",
-        "timeout": 8
+        "timeout": 4
       }
     ]
   },
@@ -22,7 +13,7 @@
       {
         "type": "command",
         "command": "python hooks\\quota_hook.py stop",
-        "timeout": 8
+        "timeout": 4
       }
     ]
   },
@@ -34,7 +25,7 @@
           {
             "type": "command",
             "command": "python hooks\\quota_hook.py pre_tool_use",
-            "timeout": 8
+            "timeout": 4
           }
         ]
       }

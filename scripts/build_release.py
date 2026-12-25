@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""Cross-platform release builder for Family Quota Guard v4.0.0."""
+"""Cross-platform release builder for Family Quota Guard v5.0.0 ("Zero-Drift Edition")."""
 
 from __future__ import annotations
 
-import shutil
+import hashlib
 import subprocess
-import sys
 import zipfile
 from pathlib import Path
 
@@ -30,13 +29,12 @@ PLUGIN_ITEMS = [
     "hooks",
     "mcp",
     "scripts",
+    "sidecars",
 ]
 
 SRC_ITEMS = [
     "cloudflare",
     "plugin",
-    "server",
-    "shared",
     "scripts",
     "tests",
     "README.md",
@@ -104,21 +102,29 @@ def _run(cmd: list[str], cwd: Path) -> None:
     subprocess.run(cmd, cwd=str(cwd), check=True)
 
 
+def _check_ascii_crlf(path: Path) -> None:
+    raw = path.read_bytes()
+    raw.decode("ascii")
+    if b"\n" in raw.replace(b"\r\n", b""):
+        text = raw.decode("ascii").replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
+        path.write_bytes(text.encode("ascii"))
+        print(f"[*] Normalized CRLF: {path.relative_to(REPO_ROOT)}")
+
+
 def main() -> int:
     DIST_DIR.mkdir(parents=True, exist_ok=True)
 
-    # 1. Sync shared/quota_core.py -> plugin/shared/quota_core.py
-    shared_src = REPO_ROOT / "shared" / "quota_core.py"
-    shared_dst = PLUGIN_DIR / "shared" / "quota_core.py"
-    shared_dst.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(shared_src, shared_dst)
-    print(f"[*] Synced {shared_src.relative_to(REPO_ROOT)} -> {shared_dst.relative_to(REPO_ROOT)}")
+    # 1. Enforce pure ASCII + CRLF on Windows scripts
+    for name in ("install-windows.ps1", "install-easy.bat", "install-family-quota-guard.bat"):
+        fp = PLUGIN_DIR / name
+        if fp.is_file():
+            _check_ascii_crlf(fp)
 
     # 2. Rebuild MCP App UI bundle
     _run(["node", "build.mjs"], PLUGIN_DIR / "ui")
 
-    # 3. Sync Web Admin HTML into Cloudflare Worker bundle
-    _run(["node", "scripts/sync_web_admin.mjs"], CF_DIR)
+    # 3. Validate Cloudflare Worker JS syntax
+    _run(["npm", "run", "build"], CF_DIR)
 
     # 4. Build plugin archive (dist/family-quota-guard.zip)
     plugin_zip = DIST_DIR / "family-quota-guard.zip"
@@ -138,10 +144,9 @@ def main() -> int:
     for name in ("install-family-quota-guard.bat", "install-easy.bat", "install-windows.ps1", "QUICKSTART_RU.md"):
         src = PLUGIN_DIR / name
         if src.exists():
-            shutil.copy2(src, DIST_DIR / name)
+            (DIST_DIR / name).write_bytes(src.read_bytes())
 
     # 6. Write SHA-256 checksum for verified remote auto-updates
-    import hashlib
     plugin_sha = hashlib.sha256(plugin_zip.read_bytes()).hexdigest().lower()
     sha_file = DIST_DIR / "family-quota-guard.zip.sha256"
     sha_file.write_text(f"{plugin_sha}  family-quota-guard.zip\n", encoding="utf-8")

@@ -4,20 +4,27 @@ import {
   applyHostStyleVariables,
 } from "@modelcontextprotocol/ext-apps";
 
-const DEFAULT_PRIMARY_URL = "https://family-quota-guard.bc1aude4mee.workers.dev";
-const DEFAULT_BACKUP_URL = "https://family-quota-guard.b14meequota.workers.dev";
+const DEFAULT_SERVER_URL = "https://family-quota-guard.bc1aude4mee.workers.dev";
+const POOL_KEYS = ["gemini_5h", "gemini_7d", "claudeGpt_5h", "claudeGpt_7d"];
+const MODE_RU = {
+  hard_block: "Жёсткий стоп",
+  heavy_only_block: "Только лёгкие",
+  warn_only: "Предупреждения",
+};
 
-const app = new App({ name: "Family Quota Guard", version: "4.1.0" }, {});
+const app = new App({ name: "Family Quota Guard", version: "5.0.0" }, {});
 
-const state = {
+const S = {
   tab: "member",
-  snapshot: null,
-  adminAuthed: false,
+  loginMode: "invite",
+  ui: null,
   adminOverview: null,
-  editingId: null,
-  showAddForm: false,
+  distPool: null,
+  editId: null,
+  showAdd: false,
   statusMsg: "",
   errMsg: "",
+  pollTimer: null,
 };
 
 function esc(s) {
@@ -32,21 +39,34 @@ function fmtDur(sec) {
   const d = Math.floor(sec / 86400);
   const h = Math.floor((sec % 86400) / 3600);
   const m = Math.floor((sec % 3600) / 60);
-  return [d ? `${d}д` : "", h ? `${h}ч` : "", m || (!d && !h) ? `${m}м` : ""].filter(Boolean).join(" ");
+  const s = sec % 60;
+  if (d) return `${d}д ${h}ч`;
+  if (h) return `${h}ч ${m}м`;
+  if (m) return `${m}м ${s}с`;
+  return `${s}с`;
 }
 
-function barCls(pct) {
-  if (pct >= 100) return "danger";
-  if (pct >= 80) return "warn";
-  return "";
+function fmtAge(iso) {
+  if (!iso) return "нет данных";
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return "нет данных";
+  const sec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (sec < 5) return "только что";
+  if (sec < 60) return `${sec} сек назад`;
+  if (sec < 3600) return `${Math.floor(sec / 60)} мин назад`;
+  return `${Math.floor(sec / 3600)} ч назад`;
 }
 
-function modeText(m) {
-  return {
-    hard_block: "Жёсткий блок",
-    heavy_only_block: "Только лёгкие",
-    warn_only: "Предупреждения",
-  }[m] || m;
+function liveResetSec(pool) {
+  if (!pool?.resetIso) return 0;
+  const ts = Date.parse(pool.resetIso);
+  return Number.isFinite(ts) ? Math.max(0, Math.floor((ts - Date.now()) / 1000)) : 0;
+}
+
+function remCls(rem) {
+  if (rem <= 15) return "low";
+  if (rem <= 35) return "mid";
+  return "ok";
 }
 
 async function callTool(name, args = {}) {
@@ -54,702 +74,434 @@ async function callTool(name, args = {}) {
   return res?.structuredContent || {};
 }
 
-async function refreshMember() {
+async function refreshLocal() {
   try {
-    const data = await callTool("get_member_snapshot", {});
+    const data = await callTool("get_live_state", {});
     if (data && data.generatedAt) {
-      state.snapshot = data;
-      state.errMsg = "";
-      if (data.connection?.isAdmin && state.tab === "admin" && !state.adminAuthed) {
-        await tryAdminSession();
-      }
+      S.ui = data;
       render();
     }
   } catch (e) {
-    state.errMsg = String(e?.message || e);
+    S.errMsg = String(e?.message || e);
     render();
   }
 }
 
-async function tryAdminSession() {
-  const data = await callTool("admin_auth", {});
-  if (data.authenticated) {
-    state.adminAuthed = true;
-    state.adminOverview = data.overview;
-    state.errMsg = "";
-  } else {
-    state.adminAuthed = false;
+async function loadAdminOverview() {
+  try {
+    const res = await callTool("admin_action", { action: "overview" });
+    if (res.ok) {
+      S.adminOverview = res;
+      S.errMsg = "";
+    } else {
+      S.errMsg = res.error || "Ошибка админ-доступа";
+    }
+    render();
+  } catch (e) {
+    S.errMsg = String(e?.message || e);
+    render();
   }
-  render();
 }
 
-function renderQuotaCard(title, win, isAdminPool = false) {
-  if (!win) return "";
-  const pct = isAdminPool ? (win.familyPct ?? 0) : (win.personalPct ?? 0);
-  const rem = isAdminPool ? (win.familyRemainingPct ?? 100) : (win.personalRemainingPct ?? 100);
-  const isLive = win.quotaSource === "google_ls";
-  const isStale = isLive && Boolean(win.stale);
-  const badgeCls = barCls(isAdminPool ? pct : Math.max(pct, win.familyPct ?? 0));
-  const updShort = win.liveUpdatedAt ? String(win.liveUpdatedAt).slice(5, 16).replace("T", " ") : "";
-  const unattr = Number(win.unattributedPlanPct ?? 0);
-  const statusPill = isStale
-    ? `<span class="pill warn">Устарело</span>`
-    : (isLive ? `<span class="pill live">Google Live</span>` : `<span class="pill">Ожидание LS</span>`);
-  const footerLeft = isLive
-    ? (isAdminPool && unattr > 0.1
-        ? `Нераспр.: ${unattr}%${updShort ? ` · ${esc(updShort)}` : ""}`
-        : (updShort ? `Обн.: ${esc(updShort)} UTC` : "Прямой съём Google"))
-    : "Откройте Antigravity IDE";
-  return `
-    <div class="card">
-      <div class="row between">
-        <strong>${esc(title)}</strong>
-        <div class="row" style="gap:4px">
-          ${statusPill}
-          <span class="pill ${badgeCls}">${isAdminPool ? `${rem}% ост.` : `Пул: ${win.familyRemainingPct ?? 100}% ост.`}</span>
-        </div>
-      </div>
-      <div class="kpi-val mt6">${isAdminPool ? `${win.familyPct ?? 0}%` : `${win.planPct ?? 0}% <span class="sub">из ${win.sharePct ?? 50}% доли</span>`}</div>
-      <div class="sub">${isAdminPool ? "израсходовано семьёй (Google)" : `личный лимит: ${win.personalPct ?? 0}% · общий пул Google: ${win.familyPct ?? 0}% исп.`}</div>
-      <div class="bar-bg"><div class="bar-fill ${barCls(pct)}" style="width:${Math.min(100, pct)}%"></div></div>
-      <div class="row between sub">
-        <span>${footerLeft}</span>
-        <span>Сброс: ${fmtDur(win.resetInSec)}</span>
-      </div>
+function renderPieCard(pool, isAdmin = false) {
+  if (!pool) return "";
+  const rem = Number(pool.googleRemainingPct ?? 100);
+  const used = Number(pool.googleUsedPct ?? 0);
+  const unattr = Number(pool.unattributedPct ?? 0);
+  const slices = Array.isArray(pool.slices) ? pool.slices : [];
+  const segs = slices.map((sl) =>
+    `<div class="seg" style="width:${Math.max(0, Math.min(100, sl.spentPct))}%;background:${esc(sl.color)}" title="${esc(sl.displayName)}: ${sl.spentPct}%"></div>`
+  ).join("") + (unattr > 0.05
+    ? `<div class="seg unattr" style="width:${Math.max(0, Math.min(100, unattr))}%" title="Вне плагина: ${unattr}%"></div>`
+    : "");
+  const legend = slices.map((sl) =>
+    `<span class="leg"><span class="sw" style="background:${esc(sl.color)}"></span>${esc(sl.displayName)} <b>${sl.spentPct}%</b></span>`
+  ).join("") + (unattr > 0.05
+    ? `<span class="leg"><span class="sw striped"></span>Вне плагина <b>${unattr}%</b></span>`
+    : "") + `<span class="leg"><span class="sw" style="background:#1e293b;border:1px solid #475569"></span>Свободно <b>${rem.toFixed(1)}%</b></span>`;
+  const fresh = !pool.hasLive
+    ? `<span class="pill">Ожидание Agy</span>`
+    : pool.stale
+      ? `<span class="pill warn">Устарело · ${esc(fmtAge(pool.updatedAt))}</span>`
+      : `<span class="pill live"><span class="dot"></span>Agy · ${esc(fmtAge(pool.updatedAt))}</span>`;
+  const distBtn = isAdmin && unattr >= 0.1
+    ? `<div class="dist"><div class="row" style="justify-content:space-between"><span><b>Вне плагина: ${unattr}%</b></span><button class="btn amber" data-dist="${esc(pool.poolKey)}">Распределить вручную</button></div></div>`
+    : "";
+  return `<div class="card">
+    <div class="card-hdr">
+      <div><div class="title">${esc(pool.label)}</div><div class="muted">Сброс: <b data-rst="${esc(pool.resetIso || "")}">${esc(fmtDur(liveResetSec(pool)))}</b></div></div>
+      <div style="text-align:right"><div class="big ${remCls(rem)}">${rem.toFixed(1)}%</div><div class="muted">в Agy</div></div>
     </div>
-  `;
+    <div class="pie">${segs}</div>
+    <div class="legend">${legend}</div>
+    <div class="row" style="justify-content:space-between"><span class="muted">Потрачено: <b>${used.toFixed(1)}%</b></span>${fresh}</div>
+    ${distBtn}
+  </div>`;
 }
 
-function renderMemberTab() {
-  const snap = state.snapshot;
-  if (!snap) return `<div class="loading">Загрузка данных...</div>`;
-  const acc = snap.account;
-  if (!acc) {
-    return `
-      <div class="card">
-        <div class="card-title">Вход в Family Quota Guard</div>
-        <p class="sub mb8">${esc(snap.serverError || "Войдите по логину и паролю, который выдал администратор.")}</p>
-        <button class="btn primary" id="goSetupBtn">Войти по логину и паролю</button>
-      </div>
-    `;
+function renderMemberView() {
+  const st = S.ui?.state;
+  if (!st || !st.account) {
+    return `<div class="card"><b>Ожидание данных от Family Quota Hub...</b><div class="muted" style="margin-top:4px">Фоновый синхронизатор подключается к серверу и читает локальный Agy.</div><div style="margin-top:10px"><button class="btn primary" id="btn-sync">Сверить с Agy сейчас</button></div></div>`;
   }
-
-  const devices = acc.devices || [];
-  return `
-    <div class="card">
-      <div class="row between">
-        <div>
-          <strong>${esc(acc.displayName)}</strong> <span class="sub">(@${esc(acc.login || acc.id)})</span>
-          <span class="pill ${acc.enabled ? "ok" : "danger"}">${acc.enabled ? "Активен" : "Пауза"}</span>
-          <span class="pill">${modeText(acc.enforcementMode)}</span>
-        </div>
-        <div class="sub">${esc(acc.subscription?.planLabel || "Google AI Ultra (5x)")}</div>
+  const acc = st.account;
+  const pools = st.pools || {};
+  const gauges = [
+    ["gemini_5h", "Gemini (5ч)"],
+    ["gemini_7d", "Gemini (7д)"],
+    ["claudeGpt_5h", "Claude / GPT (5ч)"],
+    ["claudeGpt_7d", "Claude / GPT (7д)"],
+  ].map(([pk, lbl]) => {
+    const ms = acc.pools?.[pk] || {};
+    const p = pools[pk] || {};
+    const pct = Number(ms.personalPct || 0);
+    const barCls = pct >= 100 ? "danger" : (pct >= 80 ? "warn" : "");
+    return `<div class="card">
+      <div class="card-hdr">
+        <div><div class="title">${lbl}</div><div class="muted">Доля: <b>${ms.sharePct ?? 0}%</b>${ms.bonusPct > 0 ? ` + бонус <b>${ms.bonusPct}%</b>` : ""}</div></div>
+        <div style="text-align:right"><div class="big ${remCls(100 - pct)}">${pct.toFixed(1)}%</div><div class="muted">квоты</div></div>
       </div>
-    </div>
-    <div class="grid-2">
-      ${renderQuotaCard("Gemini · 5 часов", acc.gemini?.session5h)}
-      ${renderQuotaCard("Gemini · 7 дней", acc.gemini?.weekly7d)}
-      ${renderQuotaCard("Claude / GPT · 5 часов", acc.claudeGpt?.session5h)}
-      ${renderQuotaCard("Claude / GPT · 7 дней", acc.claudeGpt?.weekly7d)}
-    </div>
-    ${devices.length ? `
-      <div class="card">
-        <div class="card-title">Устройства аккаунта (${devices.length})</div>
-        <table>
-          <thead><tr><th>ПК</th><th>Gemini (5ч / 7д)</th><th>Claude (5ч / 7д)</th><th>Статус</th></tr></thead>
-          <tbody>
-            ${devices.map(d => `
-              <tr>
-                <td><strong>${esc(d.deviceName || d.hostname)}</strong><div class="sub">${esc(d.lastModel || "")}</div></td>
-                <td>${d.gemini5h?.planPct ?? 0}% / ${d.gemini7d?.planPct ?? 0}%</td>
-                <td>${d.claude5h?.planPct ?? 0}% / ${d.claude7d?.planPct ?? 0}%</td>
-                <td><span class="pill ${d.enabled ? "ok" : "danger"}">${d.enabled ? "Активен" : "Пауза"}</span></td>
-              </tr>
-            `).join("")}
-          </tbody>
-        </table>
-      </div>
-    ` : ""}
-  `;
+      <div class="meter"><div class="${barCls}" style="width:${Math.min(100, pct)}%"></div></div>
+      <div class="row" style="justify-content:space-between"><span class="muted">Доступно: <b style="color:#86efac">${ms.effectiveAvailablePlanPct ?? 0}%</b></span><span class="muted">Сброс: <b data-rst="${esc(p.resetIso || "")}">${esc(fmtDur(liveResetSec(p)))}</b></span></div>
+    </div>`;
+  }).join("");
+  return `<div class="grid" style="margin-bottom:10px">${gauges}</div>
+    <div class="card"><div class="title" style="margin-bottom:8px">Общие пулы семьи (точное зеркало Agy)</div>
+    <div class="grid">${POOL_KEYS.map((pk) => renderPieCard(pools[pk], false)).join("")}</div></div>`;
 }
 
-function renderAdminTab() {
-  if (!state.adminAuthed) {
-    return `
-      <div class="card">
-        <div class="card-title">Вход администратора</div>
-        <div class="mb8"><label>Логин</label><input id="admLoginIn" placeholder="admin" value="${esc(state.snapshot?.connection?.login || "admin")}" /></div>
-        <div class="mb8"><label>Пароль</label><input id="admPassIn" type="password" placeholder="Пароль администратора" /></div>
-        <button class="btn primary" id="admLoginBtn">Войти</button>
+function renderAdminView() {
+  if (!S.adminOverview) {
+    return `<div class="card"><div class="muted">Загрузка панели администратора...</div></div>`;
+  }
+  const ov = S.adminOverview;
+  const poolsHtml = `<div class="grid" style="margin-bottom:10px">${POOL_KEYS.map((pk) => renderPieCard(ov.pools?.[pk], true)).join("")}</div>`;
+
+  let distBox = "";
+  if (S.distPool && ov.pools?.[S.distPool]) {
+    const p = ov.pools[S.distPool];
+    const opts = (ov.accounts || []).map((a) => `<option value="${esc(a.id)}">${esc(a.displayName)}</option>`).join("");
+    distBox = `<div class="card" style="margin-bottom:10px;border-color:rgba(245,158,11,.55)">
+      <div class="card-hdr"><div class="title">Распределить «Вне плагина»: ${esc(p.label)} (${p.unattributedPct}%)</div><button class="btn" id="close-dist">✕</button></div>
+      <label>Сколько % распределить</label>
+      <input id="dist-amt" type="number" step="0.1" min="0.1" max="${p.unattributedPct}" value="${p.unattributedPct}" />
+      <div class="row" style="margin-top:8px">
+        <button class="btn primary" id="dist-even">Поровну</button>
+        <button class="btn green" id="dist-share">По долям</button>
       </div>
-    `;
+      <div class="row" style="margin-top:8px">
+        <select id="dist-acc" style="flex:1">${opts}</select>
+        <button class="btn amber" id="dist-one">Назначить</button>
+      </div>
+    </div>`;
   }
 
-  const ov = state.adminOverview;
-  if (!ov) return `<div class="loading">Загрузка админ-данных...</div>`;
-  const fp = ov.familyPool || {};
-  const sub = ov.subscription || {};
-  const cl = ov.cluster || {};
-  const accounts = ov.accounts || [];
-  const editing = state.editingId ? accounts.find(a => a.id === state.editingId) : null;
+  let addBox = "";
+  if (S.showAdd) {
+    addBox = `<div class="card" style="margin-bottom:10px">
+      <div class="card-hdr"><div class="title">Новый участник</div><button class="btn" id="close-add">✕</button></div>
+      <label>Имя</label><input id="na-name" placeholder="Маша" />
+      <label>Логин</label><input id="na-login" placeholder="masha" />
+      <label>Пароль (необязательно)</label><input id="na-pw" type="password" />
+      <label>Доля (%)</label><input id="na-share" type="number" min="0" max="100" value="25" />
+      <div style="margin-top:8px"><button class="btn primary" id="do-add">Создать</button></div>
+    </div>`;
+  }
 
-  return `
-    <div class="card">
-      <div class="row between">
-        <div>
-          <strong>Общий пул семьи · ${esc(sub.planLabel || sub.plan)}</strong>
-          <div class="sub">${sub.lastLsSyncAt ? `Google Live: ${esc(sub.lastLsSyncAt.slice(0,19).replace("T"," "))}` : "Ожидает синхронизации LS"}${sub.primaryGoogleEmail ? ` · ${esc(sub.primaryGoogleEmail)}` : ""}</div>
+  let editBox = "";
+  if (S.editId) {
+    const acc = (ov.accounts || []).find((a) => a.id === S.editId);
+    if (acc) {
+      editBox = `<div class="card" style="margin-bottom:10px;border-color:var(--accent)">
+        <div class="card-hdr"><div class="title">Редактирование: ${esc(acc.displayName)}</div><button class="btn" id="close-ed">✕</button></div>
+        <label>Режим</label>
+        <select id="ed-mode">
+          <option value="hard_block"${acc.enforcementMode === "hard_block" ? " selected" : ""}>Жёсткий стоп</option>
+          <option value="heavy_only_block"${acc.enforcementMode === "heavy_only_block" ? " selected" : ""}>Только лёгкие (Helium/Flash)</option>
+          <option value="warn_only"${acc.enforcementMode === "warn_only" ? " selected" : ""}>Только предупреждения</option>
+        </select>
+        <div class="grid">
+          <div><label>Gemini 5ч (%)</label><input id="ed-g5" type="number" min="0" max="100" value="${acc.gemini5hPct}" /></div>
+          <div><label>Gemini 7д (%)</label><input id="ed-g7" type="number" min="0" max="100" value="${acc.gemini7dPct}" /></div>
+          <div><label>Claude 5ч (%)</label><input id="ed-c5" type="number" min="0" max="100" value="${acc.claude5hPct}" /></div>
+          <div><label>Claude 7д (%)</label><input id="ed-c7" type="number" min="0" max="100" value="${acc.claude7dPct}" /></div>
+        </div>
+        <div style="margin-top:8px"><button class="btn primary" id="do-ed">Сохранить</button></div>
+      </div>`;
+    }
+  }
+
+  const membersHtml = `<div class="row" style="justify-content:space-between;margin-bottom:8px">
+      <div class="title">Участники (${ov.accounts?.length || 0})</div>
+      <div class="row"><button class="btn" id="btn-eq">Поровну всем</button><button class="btn primary" id="btn-add">+ Участник</button></div>
+    </div>
+    <div class="grid">${(ov.accounts || []).map((a) => {
+      const minis = POOL_KEYS.map((pk) => {
+        const ms = a.pools?.[pk] || {};
+        const lbl = pk === "gemini_5h" ? "G5ч" : pk === "gemini_7d" ? "G7д" : pk === "claudeGpt_5h" ? "C5ч" : "C7д";
+        return `<div class="mini-box"><div class="muted">${lbl}</div><b>${Number(ms.personalPct || 0).toFixed(0)}%</b></div>`;
+      }).join("");
+      return `<div class="card">
+        <div class="card-hdr">
+          <div class="row"><span class="sw" style="width:11px;height:11px;background:${esc(a.color)}"></span><div><b>${esc(a.displayName)}</b><div class="muted">@${esc(a.login)} · ${esc(MODE_RU[a.enforcementMode] || a.enforcementMode)}</div></div></div>
+          <span class="pill ${a.enabled ? "live" : "err"}">${a.enabled ? "Активен" : "Пауза"}</span>
+        </div>
+        <div class="mini-grid">${minis}</div>
+        <div class="row" style="justify-content:space-between;margin-bottom:6px">
+          <span class="code-pill">${esc(a.inviteCode || "—")}</span>
+          <button class="btn" data-regen="${esc(a.id)}">Новый код</button>
         </div>
         <div class="row">
-          <button class="btn sm primary" id="admAddToggle">+ Участник</button>
-          <button class="btn sm" id="admAutoLsBtn">Считать с Google</button>
-          <button class="btn sm" id="admRefreshBtn">Обновить</button>
+          <button class="btn green" data-bonus="${esc(a.id)}">+10%</button>
+          <button class="btn" data-toggle="${esc(a.id)}" data-en="${a.enabled ? "0" : "1"}">${a.enabled ? "Пауза" : "Вкл."}</button>
+          <button class="btn primary" data-edit="${esc(a.id)}">Доли</button>
+          ${a.isAdmin ? "" : `<button class="btn danger" data-del="${esc(a.id)}">Уд.</button>`}
         </div>
-      </div>
-    </div>
+      </div>`;
+    }).join("")}</div>`;
 
-    <div class="grid-2">
-      ${renderQuotaCard("Семья Gemini · 5ч", fp.gemini?.session5h, true)}
-      ${renderQuotaCard("Семья Gemini · 7д", fp.gemini?.weekly7d, true)}
-      ${renderQuotaCard("Семья Claude/GPT · 5ч", fp.claudeGpt?.session5h, true)}
-      ${renderQuotaCard("Семья Claude/GPT · 7д", fp.claudeGpt?.weekly7d, true)}
-    </div>
-
-    ${state.showAddForm ? `
-      <div class="card">
-        <div class="card-title">Новый участник семьи</div>
-        <div class="grid-2 mb8">
-          <div><label>Имя</label><input id="newAccName" placeholder="Напр. DELLSIN" /></div>
-          <div><label>Логин</label><input id="newAccLogin" placeholder="dellsin" /></div>
-          <div><label>Пароль</label><input id="newAccPass" type="text" placeholder="Минимум 4 символа" /></div>
-          <div><label>Доля подписки (%)</label><input id="newAccPct" type="number" value="50" min="1" max="100" /></div>
-          <div>
-            <label>Режим</label>
-            <select id="newAccMode">
-              <option value="hard_block">Жёсткий блок (100%)</option>
-              <option value="heavy_only_block">Только лёгкие модели</option>
-              <option value="warn_only">Предупреждения</option>
-            </select>
-          </div>
-        </div>
-        <div class="row">
-          <button class="btn primary sm" id="newAccSubmit">Создать</button>
-          <button class="btn sm" id="newAccCancel">Отмена</button>
-        </div>
-      </div>
-    ` : ""}
-
-    ${editing ? `
-      <div class="card">
-        <div class="card-title">Настройка: ${esc(editing.displayName)} (@${esc(editing.login || editing.id)})</div>
-        <div class="grid-2 mb8">
-          <div><label>Логин</label><input id="edLogin" value="${esc(editing.login || editing.id)}" /></div>
-          <div><label>Новый пароль (пусто = не менять)</label><input id="edPass" type="password" placeholder="Новый пароль" /></div>
-          <div><label>Gemini 5ч (%)</label><input id="edG5" type="number" value="${editing.gemini5hPct}" min="0" max="100" /></div>
-          <div><label>Gemini 7д (%)</label><input id="edG7" type="number" value="${editing.gemini7dPct}" min="0" max="100" /></div>
-          <div><label>Claude 5ч (%)</label><input id="edC5" type="number" value="${editing.claude5hPct}" min="0" max="100" /></div>
-          <div><label>Claude 7д (%)</label><input id="edC7" type="number" value="${editing.claude7dPct}" min="0" max="100" /></div>
-          <div>
-            <label>Режим</label>
-            <select id="edMode">
-              <option value="hard_block" ${editing.enforcementMode==="hard_block"?"selected":""}>Жёсткий блок</option>
-              <option value="heavy_only_block" ${editing.enforcementMode==="heavy_only_block"?"selected":""}>Только лёгкие</option>
-              <option value="warn_only" ${editing.enforcementMode==="warn_only"?"selected":""}>Предупреждения</option>
-            </select>
-          </div>
-          <div>
-            <label>Статус</label>
-            <select id="edEnabled">
-              <option value="1" ${editing.enabled?"selected":""}>Активен</option>
-              <option value="0" ${!editing.enabled?"selected":""}>Пауза</option>
-            </select>
-          </div>
-        </div>
-        <div class="mb8" style="padding:8px;border:1px solid var(--border);border-radius:8px;">
-          <div class="sub mb8"><strong>Потрачено вручную (% от общей подписки Google)</strong></div>
-          <div class="grid-2 mb8">
-            <div><label>G 5ч (%)</label><input id="edUsedG5" type="number" min="0" max="100" step="0.1" value="${editing.gemini?.session5h?.planPct ?? 0}" /></div>
-            <div><label>G 7д (%)</label><input id="edUsedG7" type="number" min="0" max="100" step="0.1" value="${editing.gemini?.weekly7d?.planPct ?? 0}" /></div>
-            <div><label>C 5ч (%)</label><input id="edUsedC5" type="number" min="0" max="100" step="0.1" value="${editing.claudeGpt?.session5h?.planPct ?? 0}" /></div>
-            <div><label>C 7д (%)</label><input id="edUsedC7" type="number" min="0" max="100" step="0.1" value="${editing.claudeGpt?.weekly7d?.planPct ?? 0}" /></div>
-          </div>
-          <button class="btn sm primary" id="edSetUsageBtn">Задать расход %</button>
-        </div>
-        <div class="row between">
-          <div class="row">
-            <button class="btn sm" id="edResetBtn">Сбросить %</button>
-            ${!editing.isAdmin ? `<button class="btn sm danger" id="edDeleteBtn">Удалить</button>` : ""}
-          </div>
-          <div class="row">
-            <button class="btn sm" id="edCancelBtn">Отмена</button>
-            <button class="btn sm primary" id="edSaveBtn">Сохранить</button>
-          </div>
-        </div>
-        ${(editing.devices && editing.devices.length) ? `
-          <div class="mt8">
-            <div class="card-title">Устройства (${editing.devices.length})</div>
-            <table>
-              <thead><tr><th>ПК</th><th>G 5ч/7д</th><th>C 5ч/7д</th><th></th></tr></thead>
-              <tbody>
-                ${editing.devices.map(d => `
-                  <tr>
-                    <td><strong>${esc(d.deviceName || d.hostname)}</strong> ${!d.enabled ? '<span class="pill danger">Пауза</span>' : ""}</td>
-                    <td>${d.gemini5h?.planPct ?? 0}% / ${d.gemini7d?.planPct ?? 0}%</td>
-                    <td>${d.claude5h?.planPct ?? 0}% / ${d.claude7d?.planPct ?? 0}%</td>
-                    <td class="row">
-                      <button class="btn sm" data-dev-toggle="${esc(d.deviceId)}" data-dev-en="${d.enabled ? "0" : "1"}">${d.enabled ? "Пауза" : "Вкл"}</button>
-                      <button class="btn sm danger" data-dev-del="${esc(d.deviceId)}">Удал.</button>
-                    </td>
-                  </tr>
-                `).join("")}
-              </tbody>
-            </table>
-          </div>
-        ` : ""}
-      </div>
-    ` : ""}
-
-    <div class="card">
-      <div class="card-title">Участники (${accounts.length})</div>
-      <table>
-        <thead><tr><th>Имя / Логин</th><th>Gemini (5ч · 7д)</th><th>Claude/GPT (5ч · 7д)</th><th>Режим</th><th></th></tr></thead>
-        <tbody>
-          ${accounts.map(a => {
-            const g5 = a.gemini.session5h, g7 = a.gemini.weekly7d;
-            const c5 = a.claudeGpt.session5h, c7 = a.claudeGpt.weekly7d;
-            return `
-            <tr>
-              <td><strong>${esc(a.displayName)}</strong> ${!a.enabled ? '<span class="pill danger">Пауза</span>' : ""}<div class="sub">@${esc(a.login || a.id)} · ${a.deviceCount ?? 0} ПК</div></td>
-              <td>
-                <div class="w-block"><div>5ч: <strong>${g5.planPct}%</strong> <span class="sub">(${g5.personalPct}% личн.)</span></div><div class="bar-bg sm"><div class="bar-fill ${barCls(g5.personalPct)}" style="width:${Math.min(100, g5.personalPct)}%"></div></div></div>
-                <div class="w-block"><div>7д: <strong>${g7.planPct}%</strong> <span class="sub">(${g7.personalPct}% личн.)</span></div><div class="bar-bg sm"><div class="bar-fill ${barCls(g7.personalPct)}" style="width:${Math.min(100, g7.personalPct)}%"></div></div></div>
-              </td>
-              <td>
-                <div class="w-block"><div>5ч: <strong>${c5.planPct}%</strong> <span class="sub">(${c5.personalPct}% личн.)</span></div><div class="bar-bg sm"><div class="bar-fill ${barCls(c5.personalPct)}" style="width:${Math.min(100, c5.personalPct)}%"></div></div></div>
-                <div class="w-block"><div>7д: <strong>${c7.planPct}%</strong> <span class="sub">(${c7.personalPct}% личн.)</span></div><div class="bar-bg sm"><div class="bar-fill ${barCls(c7.personalPct)}" style="width:${Math.min(100, c7.personalPct)}%"></div></div></div>
-              </td>
-              <td><span class="pill">${modeText(a.enforcementMode)}</span></td>
-              <td><button class="btn sm" data-edit-id="${esc(a.id)}">Изм.</button></td>
-            </tr>`;
-          }).join("")}
-        </tbody>
-      </table>
-    </div>
-
-    <div class="card">
-      <div class="card-title">Резервный сервер и быстрый перескок на ВМ</div>
-      <div class="mb8"><label>1 Резервный сервер (URL зеркала)</label><input id="clBackupUrl" value="${esc(cl.backupServerUrl || "")}" placeholder="${DEFAULT_BACKUP_URL}" /></div>
-      <div class="mb8"><label>Перенаправить всех клиентов на новый сервер / ВМ (redirectServerUrl)</label><input id="clRedirectUrl" value="${esc(cl.redirectServerUrl || "")}" placeholder="Оставьте пустым или укажите https://vm.example.com" /></div>
-      <div class="row between">
-        <span class="sub">${cl.lastMirrorAt ? `Зеркало: ${esc(cl.lastMirrorStatus || "ok")} (${esc(cl.lastMirrorAt.slice(0,19).replace("T"," "))})` : "Зеркало ещё не отправлялось"}</span>
-        <div class="row">
-          <button class="btn sm" id="clSaveBtn">Сохранить</button>
-          <button class="btn sm primary" id="clSyncNowBtn">Синхронизировать резерв</button>
-        </div>
-      </div>
-    </div>
-
-    <div class="card">
-      <div class="card-title">Дистанционное обновление плагина (v4.1+)</div>
-      <div class="sub mb8">${cl.pluginUpdate?.latestVersion ? `Целевая версия: <strong>v${esc(cl.pluginUpdate.latestVersion)}</strong> · ${cl.pluginUpdate.enabled ? "Раздаётся всем" : "На паузе"} · SHA: <code>${esc((cl.pluginUpdate.sha256||"—").slice(0,12))}…</code>` : "Ещё не опубликовано — нажмите кнопку ниже."}</div>
-      <div class="row" style="gap:6px;flex-wrap:wrap">
-        <button class="btn sm primary" id="puPublishBtn">Выкатить свежий релиз с GitHub</button>
-        <button class="btn sm" id="puToggleBtn">${cl.pluginUpdate?.enabled ? "Пауза" : "Включить"}</button>
-      </div>
-    </div>
-  `;
+  return distBox + addBox + editBox + poolsHtml + membersHtml;
 }
 
-function renderSetupTab() {
-  const conn = state.snapshot?.connection || {};
-  const upd = state.snapshot?.updateStatus || {};
-  const primaryUrl = conn.primaryServerUrl || conn.serverUrl || DEFAULT_PRIMARY_URL;
-  const backupUrl = conn.backupServerUrl || DEFAULT_BACKUP_URL;
-  return `
-    <div class="card">
-      <div class="card-title">${conn.login ? `Вход выполнен: @${esc(conn.login)}` : "Вход по логину и паролю"}</div>
-      <div class="sub mb8">Активный сервер: <code>${esc(conn.serverUrl || primaryUrl)}</code> · Версия: <strong>v${esc(conn.pluginVersion || upd.installedVersion || "4.1.0")}</strong></div>
-      <div class="mb8"><label>Логин</label><input id="loginUserIn" value="${esc(conn.login || "")}" placeholder="Например: admin или dellsin" /></div>
-      <div class="mb8"><label>Пароль</label><input id="loginPassIn" type="password" placeholder="Введите пароль" /></div>
-      <details class="mb8">
-        <summary class="sub">Серверы (Основной + 1 Резервный) и обновления</summary>
-        <div class="mt6 mb8"><label>Основной сервер</label><input id="cfgUrl" value="${esc(primaryUrl)}" /></div>
-        <div class="mb8"><label>Резервный сервер</label><input id="cfgBackup" value="${esc(backupUrl)}" /></div>
-        <div class="mb8">
-          <label>При недоступности сервера</label>
-          <select id="cfgOffline">
-            <option value="use_cache" ${conn.offlineBehavior==="use_cache"?"selected":""}>Локальный кэш (рекомендуется)</option>
-            <option value="fail_closed" ${conn.offlineBehavior==="fail_closed"?"selected":""}>Блокировать</option>
-            <option value="fail_open" ${conn.offlineBehavior==="fail_open"?"selected":""}>Разрешать</option>
-          </select>
-        </div>
-        <div class="row between mb8">
-          <label style="margin:0"><input type="checkbox" id="cfgAutoUpdate" ${conn.autoUpdate!==false?"checked":""} /> Автообновление по команде админа</label>
-          <button class="btn sm" id="updNowBtn">${upd.updateAvailable ? `Обновить до v${esc(upd.latestVersion)}` : "Проверить обновление"}</button>
-        </div>
-      </details>
-      <div class="row between">
-        <button class="btn primary" id="clientLoginBtn">Войти и подключить</button>
-        ${conn.hasAccountToken ? `<button class="btn sm danger" id="clientLogoutBtn">Выйти</button>` : ""}
-      </div>
-      <p class="sub mt8">Web-панель в браузере: <code>${esc(conn.serverUrl || primaryUrl)}/</code></p>
+function renderLoginView() {
+  const conn = S.ui?.connection || {};
+  return `<div class="card" style="max-width:420px;margin:20px auto">
+    <div class="brand" style="margin-bottom:10px"><span class="logo">Q</span><div><div>Family Quota Guard v5.0</div><div class="muted">0% расхода подписки Agy · Real-time</div></div></div>
+    <div class="tabs">
+      <button class="tab ${S.loginMode === "invite" ? "active" : ""}" data-lm="invite">Код FQG-XXXX</button>
+      <button class="tab ${S.loginMode === "password" ? "active" : ""}" data-lm="password">Логин и пароль</button>
     </div>
-  `;
+    <label>Сервер</label>
+    <input id="lg-srv" value="${esc(conn.serverUrl || DEFAULT_SERVER_URL)}" />
+    ${S.loginMode === "invite"
+      ? `<label>Код приглашения</label><input id="lg-code" placeholder="FQG-XXXX" style="text-transform:uppercase;font-weight:700;text-align:center;letter-spacing:1.2px" />`
+      : `<label>Логин</label><input id="lg-user" placeholder="admin" /><label>Пароль</label><input id="lg-pw" type="password" />`}
+    ${S.errMsg ? `<div class="msg err" style="margin-top:8px">${esc(S.errMsg)}</div>` : ""}
+    <button class="btn primary" id="do-login" style="width:100%;margin-top:12px;padding:8px">Войти</button>
+  </div>`;
 }
 
 function render() {
   const root = document.getElementById("root");
-  const online = Boolean(state.snapshot?.online);
-  const upd = state.snapshot?.updateStatus || {};
-  const conn = state.snapshot?.connection || {};
-  let body = "";
-  if (state.tab === "member") body = renderMemberTab();
-  else if (state.tab === "admin") body = renderAdminTab();
-  else body = renderSetupTab();
+  if (!S.ui) {
+    root.innerHTML = `<div class="loading">Загрузка Family Quota Guard...</div>`;
+    return;
+  }
+  const conn = S.ui.connection || {};
+  if (!conn.login && !S.ui.configured) {
+    root.innerHTML = renderLoginView();
+    bind();
+    return;
+  }
 
-  const updBanner = upd.restartRequired
-    ? `<div class="card" style="border-color:#22c55e;color:#22c55e">Плагин обновлён до <strong>v${esc(upd.installedVersion)}</strong> — перезапустите Antigravity, чтобы применить новый UI.</div>`
-    : (upd.updateAvailable
-      ? `<div class="card row between" style="border-color:#eab308"><span>Доступно обновление <strong>v${esc(upd.latestVersion)}</strong> (сейчас v${esc(upd.installedVersion)})</span><button class="btn sm primary" id="updBannerBtn">Обновить</button></div>`
-      : "");
+  const wsBadge = conn.wsConnected
+    ? `<span class="pill live"><span class="dot"></span>WS Live</span>`
+    : `<span class="pill warn"><span class="dot"></span>${esc(conn.transport || "sync")}</span>`;
 
-  root.innerHTML = `
-    <div class="header">
-      <div class="title-wrap">
-        <span class="pulse ${online ? "" : "off"}"></span>
-        <div>
-          <div class="title">Family Quota Guard v${esc(conn.pluginVersion || "4.1.0")}</div>
-          <div class="sub">${online ? "Google Live · на связи" : "Офлайн / не выполнен вход"}</div>
-        </div>
+  const msgs = (S.statusMsg ? `<div class="msg">${esc(S.statusMsg)}</div>` : "")
+    + (S.errMsg ? `<div class="msg err">${esc(S.errMsg)}</div>` : "");
+
+  const tabs = `<div class="tabs">
+    <button class="tab ${S.tab === "member" ? "active" : ""}" data-tab="member">Мои квоты</button>
+    ${conn.isAdmin ? `<button class="tab ${S.tab === "admin" ? "active" : ""}" data-tab="admin">Админ</button>` : ""}
+    <button class="tab ${S.tab === "setup" ? "active" : ""}" data-tab="setup">Статус</button>
+  </div>`;
+
+  let content = "";
+  if (S.tab === "admin" && conn.isAdmin) {
+    content = renderAdminView();
+  } else if (S.tab === "setup") {
+    const upd = S.ui.updateStatus || {};
+    content = `<div class="card">
+      <div class="title" style="margin-bottom:8px">Подключение и диагностика</div>
+      <div class="muted">Сервер: <b>${esc(conn.serverUrl)}</b></div>
+      <div class="muted">Аккаунт: <b>@${esc(conn.login)}</b> · ПК: <b>${esc(conn.deviceName)}</b></div>
+      <div class="muted">Транспорт: <b>${esc(conn.transport)}</b> · Локальный Agy LS: <b>${conn.lsConnected ? "подключён" : "не найден"}</b></div>
+      <div class="muted">Версия плагина: <b>v${esc(conn.pluginVersion)}</b>${upd.updateAvailable ? ` (доступна v${esc(upd.latestVersion)})` : ""}</div>
+      ${conn.lastError ? `<div class="msg err" style="margin-top:8px">${esc(conn.lastError)}</div>` : ""}
+      <div class="row" style="margin-top:10px">
+        <button class="btn primary" id="btn-sync">Сверить с Agy сейчас</button>
+        <button class="btn danger" id="btn-logout">Выйти</button>
       </div>
-      <div class="row">
-        <button class="btn sm" id="refNowBtn">Обновить</button>
-      </div>
-    </div>
-
-    <div class="tabs">
-      <button class="tab ${state.tab==="member"?"active":""}" data-tab="member">Мой лимит</button>
-      <button class="tab ${state.tab==="admin"?"active":""}" data-tab="admin">Админ-панель</button>
-      <button class="tab ${state.tab==="setup"?"active":""}" data-tab="setup">Вход</button>
-    </div>
-
-    ${updBanner}
-    ${state.errMsg ? `<div class="card" style="border-color:#ef4444;color:#ef4444">${esc(state.errMsg)}</div>` : ""}
-    ${state.statusMsg ? `<div class="card" style="border-color:#22c55e;color:#22c55e">${esc(state.statusMsg)}</div>` : ""}
-    ${body}
-  `;
-
-  root.querySelectorAll("[data-tab]").forEach((el) => {
-    el.onclick = async () => {
-      state.tab = el.dataset.tab;
-      state.statusMsg = "";
-      state.errMsg = "";
-      if (state.tab === "admin" && state.snapshot?.connection?.isAdmin && !state.adminAuthed) {
-        await tryAdminSession();
-        return;
-      }
-      render();
-    };
-  });
-
-  const refBtn = document.getElementById("refNowBtn");
-  if (refBtn) refBtn.onclick = () => refreshMember();
-  const goSetup = document.getElementById("goSetupBtn");
-  if (goSetup) goSetup.onclick = () => { state.tab = "setup"; render(); };
-
-  const clLoginBtn = document.getElementById("clientLoginBtn");
-  if (clLoginBtn) {
-    clLoginBtn.onclick = async () => {
-      const login = document.getElementById("loginUserIn").value.trim();
-      const password = document.getElementById("loginPassIn").value;
-      const serverUrl = document.getElementById("cfgUrl")?.value.trim() || DEFAULT_PRIMARY_URL;
-      const backupServerUrl = document.getElementById("cfgBackup")?.value.trim() || "";
-      const res = await callTool("client_login", { login, password, serverUrl, backupServerUrl });
-      if (res.ok) {
-        state.snapshot = res.snapshot;
-        state.statusMsg = "Вход выполнен";
-        state.errMsg = "";
-        if (res.isAdmin && res.overview) {
-          state.adminAuthed = true;
-          state.adminOverview = res.overview;
-        }
-        state.tab = "member";
-      } else {
-        state.errMsg = res.error || "Ошибка входа";
-      }
-      render();
-    };
-  }
-  const clLogoutBtn = document.getElementById("clientLogoutBtn");
-  if (clLogoutBtn) {
-    clLogoutBtn.onclick = async () => {
-      const res = await callTool("client_logout", {});
-      state.snapshot = res.snapshot;
-      state.adminAuthed = false;
-      state.adminOverview = null;
-      state.statusMsg = "Выход выполнен";
-      render();
-    };
+    </div>`;
+  } else {
+    content = renderMemberView();
   }
 
-  const admLoginBtn = document.getElementById("admLoginBtn");
-  if (admLoginBtn) {
-    admLoginBtn.onclick = async () => {
-      const login = document.getElementById("admLoginIn").value.trim();
-      const password = document.getElementById("admPassIn").value;
-      const res = await callTool("admin_auth", { login, password });
-      if (res.authenticated) {
-        state.adminAuthed = true;
-        state.adminOverview = res.overview;
-        state.errMsg = "";
-      } else {
-        state.errMsg = res.error || "Ошибка входа";
-      }
-      render();
-    };
-  }
-  const admRefreshBtn = document.getElementById("admRefreshBtn");
-  if (admRefreshBtn) {
-    admRefreshBtn.onclick = async () => {
-      const res = await callTool("admin_get_overview", {});
-      if (res.overview) state.adminOverview = res.overview;
-      render();
-    };
-  }
-  const admAutoLsBtn = document.getElementById("admAutoLsBtn");
-  if (admAutoLsBtn) {
-    admAutoLsBtn.onclick = async () => {
-      const res = await callTool("admin_auto_calibrate_ls", {});
-      if (res.ok && res.overview) {
-        state.adminOverview = res.overview;
-        state.statusMsg = "Актуальные % получены напрямую от Google";
-        state.errMsg = "";
-      } else {
-        state.errMsg = res.error || "Не удалось прочитать Google LS";
-      }
-      render();
-    };
-  }
-  const admAddToggle = document.getElementById("admAddToggle");
-  if (admAddToggle) admAddToggle.onclick = () => { state.showAddForm = !state.showAddForm; render(); };
-  const newAccCancel = document.getElementById("newAccCancel");
-  if (newAccCancel) newAccCancel.onclick = () => { state.showAddForm = false; render(); };
-  const newAccSubmit = document.getElementById("newAccSubmit");
-  if (newAccSubmit) {
-    newAccSubmit.onclick = async () => {
-      const pct = Number(document.getElementById("newAccPct").value || 50);
-      const res = await callTool("admin_create_account", {
-        displayName: document.getElementById("newAccName").value.trim(),
-        login: document.getElementById("newAccLogin").value.trim(),
-        password: document.getElementById("newAccPass").value,
-        gemini5hPct: pct, gemini7dPct: pct, claude5hPct: pct, claude7dPct: pct,
-        enforcementMode: document.getElementById("newAccMode").value,
-      });
-      if (res.ok) {
-        state.adminOverview = res.overview;
-        state.showAddForm = false;
-        state.statusMsg = `Создан @${res.account?.login}`;
-        state.errMsg = "";
-      } else {
-        state.errMsg = res.error || "Ошибка создания";
-      }
-      render();
-    };
-  }
-
-  root.querySelectorAll("[data-edit-id]").forEach((b) => {
-    b.onclick = () => { state.editingId = b.dataset.editId; render(); };
-  });
-  const edCancelBtn = document.getElementById("edCancelBtn");
-  if (edCancelBtn) edCancelBtn.onclick = () => { state.editingId = null; render(); };
-  const edSaveBtn = document.getElementById("edSaveBtn");
-  if (edSaveBtn) {
-    edSaveBtn.onclick = async () => {
-      const payload = {
-        accountId: state.editingId,
-        login: document.getElementById("edLogin").value.trim(),
-        gemini5hPct: Number(document.getElementById("edG5").value),
-        gemini7dPct: Number(document.getElementById("edG7").value),
-        claude5hPct: Number(document.getElementById("edC5").value),
-        claude7dPct: Number(document.getElementById("edC7").value),
-        enforcementMode: document.getElementById("edMode").value,
-        enabled: document.getElementById("edEnabled").value === "1",
-      };
-      const pw = document.getElementById("edPass").value;
-      if (pw) payload.password = pw;
-      const res = await callTool("admin_update_account", payload);
-      if (res.overview) state.adminOverview = res.overview;
-      state.editingId = null;
-      state.statusMsg = res.ok ? "Сохранено" : "";
-      if (!res.ok) state.errMsg = res.error || "Ошибка";
-      render();
-    };
-  }
-  const edSetUsageBtn = document.getElementById("edSetUsageBtn");
-  if (edSetUsageBtn) {
-    edSetUsageBtn.onclick = async () => {
-      const parseOpt = (id) => {
-        const raw = document.getElementById(id).value.trim();
-        return raw === "" ? null : Number(raw);
-      };
-      const res = await callTool("admin_set_usage", {
-        accountId: state.editingId,
-        gemini5hPlanPct: parseOpt("edUsedG5"),
-        gemini7dPlanPct: parseOpt("edUsedG7"),
-        claude5hPlanPct: parseOpt("edUsedC5"),
-        claude7dPlanPct: parseOpt("edUsedC7"),
-      });
-      if (res.overview) state.adminOverview = res.overview;
-      state.statusMsg = res.ok ? "Расход % обновлён" : "";
-      if (!res.ok) state.errMsg = res.error || "Ошибка";
-      state.editingId = null;
-      render();
-    };
-  }
-  const edResetBtn = document.getElementById("edResetBtn");
-  if (edResetBtn) {
-    edResetBtn.onclick = async () => {
-      const res = await callTool("admin_reset_usage", { accountId: state.editingId, bucket: "both" });
-      if (res.overview) state.adminOverview = res.overview;
-      state.editingId = null;
-      render();
-    };
-  }
-  const edDeleteBtn = document.getElementById("edDeleteBtn");
-  if (edDeleteBtn) {
-    edDeleteBtn.onclick = async () => {
-      const res = await callTool("admin_delete_account", { accountId: state.editingId });
-      if (res.overview) state.adminOverview = res.overview;
-      state.editingId = null;
-      render();
-    };
-  }
-  root.querySelectorAll("[data-dev-toggle]").forEach((btn) => {
-    btn.onclick = async () => {
-      const res = await callTool("admin_update_device", {
-        accountId: state.editingId,
-        deviceId: btn.dataset.devToggle,
-        enabled: btn.dataset.devEn === "1",
-      });
-      if (res.overview) state.adminOverview = res.overview;
-      render();
-    };
-  });
-  root.querySelectorAll("[data-dev-del]").forEach((btn) => {
-    btn.onclick = async () => {
-      const res = await callTool("admin_delete_device", {
-        accountId: state.editingId,
-        deviceId: btn.dataset.devDel,
-      });
-      if (res.overview) state.adminOverview = res.overview;
-      render();
-    };
-  });
-  const clSaveBtn = document.getElementById("clSaveBtn");
-  if (clSaveBtn) {
-    clSaveBtn.onclick = async () => {
-      const res = await callTool("admin_update_cluster", {
-        backupServerUrl: document.getElementById("clBackupUrl").value.trim(),
-        redirectServerUrl: document.getElementById("clRedirectUrl").value.trim(),
-        syncNow: false,
-      });
-      if (res.overview) state.adminOverview = res.overview;
-      state.statusMsg = res.ok ? "Настройки серверов сохранены" : "";
-      if (!res.ok) state.errMsg = res.error || "Ошибка";
-      render();
-    };
-  }
-  const clSyncNowBtn = document.getElementById("clSyncNowBtn");
-  if (clSyncNowBtn) {
-    clSyncNowBtn.onclick = async () => {
-      const res = await callTool("admin_update_cluster", {
-        backupServerUrl: document.getElementById("clBackupUrl").value.trim(),
-        redirectServerUrl: document.getElementById("clRedirectUrl").value.trim(),
-        syncNow: true,
-      });
-      if (res.overview) state.adminOverview = res.overview;
-      state.statusMsg = res.mirrorResult?.ok ? "Резервный сервер синхронизирован" : (res.mirrorResult?.status || "Сохранено");
-      render();
-    };
-  }
-  const doApplyUpdate = async () => {
-    state.statusMsg = "Проверка и загрузка обновления...";
-    state.errMsg = "";
-    render();
-    const res = await callTool("check_and_apply_update", { force: true });
-    if (res.updateStatus && state.snapshot) state.snapshot.updateStatus = res.updateStatus;
-    if (res.updated) {
-      state.statusMsg = `Обновлено до v${res.installedVersion} — перезапустите Antigravity!`;
-      state.errMsg = "";
-    } else if (res.ok) {
-      state.statusMsg = res.skipped === "up_to_date" ? "У вас уже установлена последняя версия" : "Обновление не требуется";
-      state.errMsg = "";
-    } else {
-      state.statusMsg = "";
-      state.errMsg = res.error || "Ошибка обновления";
-    }
-    render();
-  };
-  const updNowBtn = document.getElementById("updNowBtn");
-  if (updNowBtn) updNowBtn.onclick = doApplyUpdate;
-  const updBannerBtn = document.getElementById("updBannerBtn");
-  if (updBannerBtn) updBannerBtn.onclick = doApplyUpdate;
-  const cfgAutoUpdate = document.getElementById("cfgAutoUpdate");
-  if (cfgAutoUpdate) {
-    cfgAutoUpdate.onchange = async () => {
-      const res = await callTool("save_client_config", { autoUpdate: cfgAutoUpdate.checked });
-      if (res?.generatedAt) state.snapshot = res;
-      state.statusMsg = cfgAutoUpdate.checked ? "Автообновление включено" : "Автообновление выключено";
-      render();
-    };
-  }
-  const puPublishBtn = document.getElementById("puPublishBtn");
-  if (puPublishBtn) {
-    puPublishBtn.onclick = async () => {
-      state.statusMsg = "Загружаю последний релиз с GitHub...";
-      state.errMsg = "";
-      render();
-      const res = await callTool("admin_publish_plugin_update", { enabled: true });
-      if (res.overview) state.adminOverview = res.overview;
-      state.statusMsg = res.ok ? `Обновление v${res.cluster?.pluginUpdate?.latestVersion || ""} опубликовано для всех!` : "";
-      if (!res.ok) state.errMsg = res.error || "Ошибка публикации";
-      render();
-    };
-  }
-  const puToggleBtn = document.getElementById("puToggleBtn");
-  if (puToggleBtn) {
-    puToggleBtn.onclick = async () => {
-      const curEn = Boolean(state.adminOverview?.cluster?.pluginUpdate?.enabled);
-      const res = await callTool("admin_publish_plugin_update", { pluginUpdate: { enabled: !curEn } });
-      if (res.overview) state.adminOverview = res.overview;
-      state.statusMsg = res.ok ? (!curEn ? "Автообновление включено" : "Автообновление на паузе") : "";
-      if (!res.ok) state.errMsg = res.error || "Ошибка";
-      render();
-    };
-  }
+  root.innerHTML = `<div class="hdr">
+    <div class="brand"><span class="logo">Q</span><div><div>Family Quota Guard <span class="muted">v${esc(conn.pluginVersion)}</span></div><div class="muted">@${esc(conn.login || "—")} · ${esc(conn.deviceName || "")}</div></div></div>
+    <div class="row">${wsBadge}<button class="btn" id="btn-sync-top">Сверить с Agy</button></div>
+  </div>${msgs}${tabs}${content}`;
+  bind();
 }
 
-app.ontoolinput = ({ arguments: args }) => {
-  if (args?.tab && ["member", "admin", "setup"].includes(args.tab)) state.tab = args.tab;
-};
-app.ontoolresult = (res) => {
-  const sc = res?.structuredContent;
-  if (sc && sc.generatedAt) {
-    state.snapshot = sc;
+function bind() {
+  document.querySelectorAll("[data-lm]").forEach((b) => {
+    b.onclick = () => { S.loginMode = b.dataset.lm; S.errMsg = ""; render(); };
+  });
+  const doLogin = document.getElementById("do-login");
+  if (doLogin) doLogin.onclick = async () => {
+    S.errMsg = "";
+    const serverUrl = document.getElementById("lg-srv").value.trim() || DEFAULT_SERVER_URL;
+    const args = S.loginMode === "invite"
+      ? { serverUrl, inviteCode: document.getElementById("lg-code").value.trim() }
+      : { serverUrl, login: document.getElementById("lg-user").value.trim(), password: document.getElementById("lg-pw").value };
+    const res = await callTool("client_login", args);
+    if (!res.ok) { S.errMsg = res.error || "Ошибка входа"; render(); return; }
+    S.ui = res.ui;
+    if (res.overview) S.adminOverview = res.overview;
+    S.statusMsg = "Вход выполнен!";
     render();
-  }
-};
+  };
+
+  document.querySelectorAll("[data-tab]").forEach((b) => {
+    b.onclick = async () => {
+      S.tab = b.dataset.tab;
+      S.statusMsg = "";
+      if (S.tab === "admin") await loadAdminOverview();
+      else render();
+    };
+  });
+
+  const doSync = async () => {
+    S.statusMsg = "Синхронизация с Agy...";
+    render();
+    const res = await callTool("force_ls_sync", {});
+    S.ui = res;
+    if (res.syncResult?.ok) { S.statusMsg = "Синхронизировано с Agy!"; S.errMsg = ""; }
+    else { S.errMsg = res.syncResult?.error || "Ошибка"; S.statusMsg = ""; }
+    render();
+  };
+  const bs1 = document.getElementById("btn-sync"); if (bs1) bs1.onclick = doSync;
+  const bs2 = document.getElementById("btn-sync-top"); if (bs2) bs2.onclick = doSync;
+
+  const bo = document.getElementById("btn-logout");
+  if (bo) bo.onclick = async () => {
+    const res = await callTool("client_logout", {});
+    S.ui = res.ui; S.adminOverview = null; S.tab = "member"; S.statusMsg = ""; render();
+  };
+
+  document.querySelectorAll("[data-dist]").forEach((b) => {
+    b.onclick = () => { S.distPool = b.dataset.dist; render(); };
+  });
+  const cd = document.getElementById("close-dist"); if (cd) cd.onclick = () => { S.distPool = null; render(); };
+  const doDist = async (mode) => {
+    const amt = parseFloat(document.getElementById("dist-amt").value);
+    const payload = { poolKey: S.distPool, mode, amountPct: Number.isFinite(amt) ? amt : undefined };
+    if (mode === "to_account") payload.targetAccountId = document.getElementById("dist-acc").value;
+    const res = await callTool("admin_action", { action: "distribute", payload });
+    if (res.ok) { S.adminOverview = res.overview; S.distPool = null; S.statusMsg = "Распределено!"; S.errMsg = ""; }
+    else S.errMsg = res.error || "Ошибка";
+    render();
+  };
+  const de = document.getElementById("dist-even"); if (de) de.onclick = () => doDist("even");
+  const ds = document.getElementById("dist-share"); if (ds) ds.onclick = () => doDist("by_share");
+  const d1 = document.getElementById("dist-one"); if (d1) d1.onclick = () => doDist("to_account");
+
+  const ba = document.getElementById("btn-add"); if (ba) ba.onclick = () => { S.showAdd = true; render(); };
+  const ca = document.getElementById("close-add"); if (ca) ca.onclick = () => { S.showAdd = false; render(); };
+  const da = document.getElementById("do-add"); if (da) da.onclick = async () => {
+    const sh = Number(document.getElementById("na-share").value || 25);
+    const res = await callTool("admin_action", {
+      action: "save_account",
+      payload: {
+        displayName: document.getElementById("na-name").value.trim(),
+        login: document.getElementById("na-login").value.trim(),
+        password: document.getElementById("na-pw").value,
+        gemini5hPct: sh, gemini7dPct: sh, claude5hPct: sh, claude7dPct: sh,
+      },
+    });
+    if (res.ok) { S.adminOverview = res.overview; S.showAdd = false; S.statusMsg = `Создан! Код: ${res.account?.inviteCode || ""}`; }
+    else S.errMsg = res.error || "Ошибка";
+    render();
+  };
+
+  const eq = document.getElementById("btn-eq"); if (eq) eq.onclick = async () => {
+    const res = await callTool("admin_action", { action: "equalize" });
+    if (res.ok) { S.adminOverview = res.overview; S.statusMsg = "Выровнено поровну"; }
+    else S.errMsg = res.error || "Ошибка";
+    render();
+  };
+
+  document.querySelectorAll("[data-edit]").forEach((b) => { b.onclick = () => { S.editId = b.dataset.edit; render(); }; });
+  const ce = document.getElementById("close-ed"); if (ce) ce.onclick = () => { S.editId = null; render(); };
+  const deBtn = document.getElementById("do-ed"); if (deBtn) deBtn.onclick = async () => {
+    const res = await callTool("admin_action", {
+      action: "save_account",
+      payload: {
+        id: S.editId,
+        enforcementMode: document.getElementById("ed-mode").value,
+        gemini5hPct: Number(document.getElementById("ed-g5").value),
+        gemini7dPct: Number(document.getElementById("ed-g7").value),
+        claude5hPct: Number(document.getElementById("ed-c5").value),
+        claude7dPct: Number(document.getElementById("ed-c7").value),
+      },
+    });
+    if (res.ok) { S.adminOverview = res.overview; S.editId = null; S.statusMsg = "Сохранено"; }
+    else S.errMsg = res.error || "Ошибка";
+    render();
+  };
+
+  document.querySelectorAll("[data-regen]").forEach((b) => {
+    b.onclick = async () => {
+      const res = await callTool("admin_action", { action: "save_account", payload: { id: b.dataset.regen, regenerateInvite: true } });
+      if (res.ok) { S.adminOverview = res.overview; S.statusMsg = "Новый код создан"; }
+      render();
+    };
+  });
+  document.querySelectorAll("[data-bonus]").forEach((b) => {
+    b.onclick = async () => {
+      const res = await callTool("admin_action", { action: "save_account", payload: { id: b.dataset.bonus, bonusAdd: { poolKey: "gemini_5h", pct: 10 } } });
+      if (res.ok) { S.adminOverview = res.overview; S.statusMsg = "+10% добавлено к Gemini 5ч"; }
+      render();
+    };
+  });
+  document.querySelectorAll("[data-toggle]").forEach((b) => {
+    b.onclick = async () => {
+      const res = await callTool("admin_action", { action: "save_account", payload: { id: b.dataset.toggle, enabled: b.dataset.en === "1" } });
+      if (res.ok) S.adminOverview = res.overview;
+      render();
+    };
+  });
+  document.querySelectorAll("[data-del]").forEach((b) => {
+    b.onclick = async () => {
+      const res = await callTool("admin_action", { action: "delete_account", accountId: b.dataset.del });
+      if (res.ok) { S.adminOverview = res.overview; S.statusMsg = "Удалён"; }
+      render();
+    };
+  });
+}
+
 app.onhostcontextchanged = (ctx) => {
   if (ctx?.theme) applyDocumentTheme(ctx.theme);
   if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
 };
 
-async function boot() {
-  await app.connect();
-  const ctx = app.getHostContext();
-  if (ctx?.theme) applyDocumentTheme(ctx.theme);
-  if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
-  if (!state.snapshot) await refreshMember();
-}
+app.ontoolresult = (result) => {
+  const sc = result?.structuredContent;
+  if (sc && sc.generatedAt) {
+    S.ui = sc;
+    if (sc.initialTab) S.tab = sc.initialTab;
+    render();
+    if (S.tab === "admin" && sc.connection?.isAdmin) loadAdminOverview();
+  }
+};
 
-boot();
+// Local 1.5s refresh (0 Cloudflare traffic — reads local-state.json written by sync daemon!)
+setInterval(() => {
+  if (!S.distPool && !S.editId && !S.showAdd && S.tab !== "admin") {
+    refreshLocal();
+  }
+}, 1500);
+
+// Smooth 1s reset countdown tick
+setInterval(() => {
+  document.querySelectorAll("[data-rst]").forEach((el) => {
+    const iso = el.getAttribute("data-rst");
+    if (!iso) return;
+    const ts = Date.parse(iso);
+    if (Number.isFinite(ts)) el.textContent = fmtDur(Math.max(0, Math.floor((ts - Date.now()) / 1000)));
+  });
+}, 1000);
+
+app.connect().then(() => refreshLocal()).catch(() => render());

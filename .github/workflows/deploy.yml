@@ -1,0 +1,46 @@
+name: Test and Deploy Family Quota Guard v5
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check JS syntax and run quota engine tests
+        working-directory: cloudflare
+        run: |
+          npm run build
+          npm test
+      - name: Run Python v5 unit & integration tests
+        run: python3 -m unittest tests/test_v5.py -v
+
+  deploy-cloudflare:
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install Cloudflare Wrangler
+        working-directory: cloudflare
+        run: npm ci
+      - name: Deploy Worker & SQLite Durable Object
+        if: ${{ env.CLOUDFLARE_API_TOKEN != '' }}
+        working-directory: cloudflare
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: npx wrangler deploy

@@ -1,0 +1,10 @@
+{
+  "display_name": "Family Quota Sync",
+  "description": "Фоновый синхронизатор баланса квот Agy (0% расхода токенов подписки).",
+  "command": "python",
+  "args": [
+    "-u",
+    "../../shared/sync_daemon.py"
+  ],
+  "restart_policy": "on-failure"
+}

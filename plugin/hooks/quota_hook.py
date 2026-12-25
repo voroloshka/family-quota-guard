@@ -1,136 +1,130 @@
 #!/usr/bin/env python3
-"""Antigravity lifecycle hook for Family Quota Guard v4.0.
+"""Family Quota Guard v5.0 — ultra-fast (<2ms) offline-safe lifecycle hooks.
 
-Zero wasted server calls & 100% direct Google quota:
-  - PreInvocation : 100% local (checks cache + local LS, saves pre-turn-ls.json)
-  - PreToolUse    : 100% local (checks cache + local LS)
-  - PostInvocation: reads exact Google LS delta after EVERY model response & syncs
-  - Stop          : reads exact Google LS delta on Stop (deduplicated if 0 delta within 5s)
-
-Always outputs valid strict protojson on stdout and exits 0.
+Guarantees:
+- ZERO network requests inside hooks.
+- ZERO Antigravity Language Server probes inside hooks.
+- Reads pre-computed `policyMatrix` from `local-state.json`.
+- Emits turn events (`start` / `step` / `stop`) to `turn-events.jsonl` and pokes
+  the singleton background sync daemon over UDP loopback (`127.0.0.1`).
+- Strict protojson output shapes only.
 """
 
 from __future__ import annotations
 
 import json
-import os
 import sys
 import time
 from pathlib import Path
 from typing import Any
 
-PLUGIN_ROOT = Path(os.environ.get("PLUGIN_ROOT") or Path(__file__).resolve().parent.parent)
+PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 if str(PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT))
 
-from shared.client_sync import (  # noqa: E402
+from shared.common import (  # noqa: E402
     atomic_write_json,
-    compute_ls_deltas,
+    classify_bucket,
+    is_heavy_model,
     load_client_config,
     load_json,
-    overlay_local_ls_on_account,
-    probe_antigravity_ls,
     resolve_data_dir,
-    sync_with_server,
 )
-from shared.quota_core import (  # noqa: E402
-    classify_bucket,
-    evaluate_policy,
-    is_heavy_model,
-)
+from shared.sync_daemon import append_turn_event, ensure_daemon_running  # noqa: E402
 
-EXHAUSTED_PHRASES = (
-    "resource_exhausted",
-    "model quota exceeded",
-    "quota exceeded for",
-    "you have exhausted your capacity",
-)
+
+def _is_foreign_google_account(data_dir: Path, local_state: dict[str, Any]) -> bool:
+    plan = local_state.get("plan") if isinstance(local_state.get("plan"), dict) else {}
+    primary_email = str(plan.get("primaryGoogleEmail") or "").strip().lower()
+    if not primary_email:
+        return False
+    ls_snap = load_json(data_dir / "ls-snapshot.json", None)
+    if not isinstance(ls_snap, dict):
+        return False
+    cur_email = str(ls_snap.get("googleEmail") or "").strip().lower()
+    if not cur_email:
+        return False
+    return cur_email != primary_email
+
+
+def _lookup_policy(local_state: dict[str, Any], model_name: str, is_subagent_heavy: bool) -> dict[str, Any]:
+    matrix = local_state.get("policyMatrix")
+    if not isinstance(matrix, dict):
+        return {"action": "allow"}
+    bucket = classify_bucket(model_name)
+    heavy = is_heavy_model(model_name) or is_subagent_heavy
+    if is_subagent_heavy:
+        key = f"{bucket}_heavy_subagent"
+    elif heavy:
+        key = f"{bucket}_heavy"
+    else:
+        key = f"{bucket}_light"
+    entry = matrix.get(key)
+    return entry if isinstance(entry, dict) else {"action": "allow"}
 
 
 def _should_emit_warning(data_dir: Path, conv_id: str, bucket: str, threshold_bucket: str) -> bool:
-    if not conv_id or not threshold_bucket:
-        return True
-    warn_path = data_dir / "warn-state.json"
-    state = load_json(warn_path, {})
-    if not isinstance(state, dict):
-        state = {}
-    key = f"{conv_id}:{bucket}"
-    if state.get(key) == threshold_bucket:
-        return False
-    state[key] = threshold_bucket
-    if len(state) > 300:
-        state = {k: state[k] for k in list(state.keys())[-150:]}
-    atomic_write_json(warn_path, state)
-    return True
-
-
-def _save_pre_turn_snapshot(data_dir: Path, conv_id: str, ls_snap: dict[str, Any] | None) -> None:
-    if not isinstance(ls_snap, dict):
-        return
-    path = data_dir / "pre-turn-ls.json"
-    existing = load_json(path, {})
-    by_conv = existing.get("byConv") if isinstance(existing, dict) and isinstance(existing.get("byConv"), dict) else {}
+    path = data_dir / "warn-state.json"
+    st = load_json(path, {})
+    if not isinstance(st, dict):
+        st = {}
+    key = f"{conv_id or 'global'}:{bucket}"
     now = time.time()
-    entry = {
-        "ts": now,
-        "convId": conv_id,
-        "buckets": ls_snap.get("buckets") or {},
-        "googleEmail": ls_snap.get("googleEmail") or "",
-    }
-    if conv_id:
-        by_conv[conv_id] = entry
-        if len(by_conv) > 20:
-            newest = sorted(
-                by_conv.items(),
-                key=lambda kv: float((kv[1] or {}).get("ts") or 0.0) if isinstance(kv[1], dict) else 0.0,
-                reverse=True,
-            )[:20]
-            by_conv = dict(newest)
-    atomic_write_json(path, {**entry, "byConv": by_conv})
-
-
-def _load_pre_turn_snapshot(data_dir: Path, conv_id: str) -> dict[str, Any] | None:
-    raw = load_json(data_dir / "pre-turn-ls.json", None)
-    if not isinstance(raw, dict):
-        return None
-    if conv_id and isinstance(raw.get("byConv"), dict):
-        per_conv = raw["byConv"].get(conv_id)
-        if isinstance(per_conv, dict) and isinstance(per_conv.get("buckets"), dict):
-            return per_conv
-    return raw
+    prev = st.get(key)
+    if isinstance(prev, dict) and prev.get("tb") == threshold_bucket and (now - float(prev.get("ts") or 0.0)) < 1800.0:
+        return False
+    st[key] = {"tb": threshold_bucket, "ts": now}
+    if len(st) > 60:
+        newest = sorted(st.items(), key=lambda kv: float((kv[1] or {}).get("ts") or 0.0), reverse=True)[:40]
+        st = dict(newest)
+    atomic_write_json(path, st)
+    return True
 
 
 def handle_pre_invocation(data_dir: Path, payload: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
     model_name = str(payload.get("modelName") or "")
     conv_id = str(payload.get("conversationId") or "")
+    inv_num = int(payload.get("invocationNum") or 0)
+    bucket = classify_bucket(model_name)
 
-    # 1. Probe local Google LS silently (<15ms) and store pre-turn baseline
-    ls_snap = probe_antigravity_ls(data_dir, force=True)
-    _save_pre_turn_snapshot(data_dir, conv_id, ls_snap)
+    ensure_daemon_running(data_dir, PLUGIN_ROOT)
 
-    # 2. 100% local policy check (only sync once if cache file has never been created)
-    cache_path = data_dir / "state-cache.json"
-    cached = load_json(cache_path, {})
-    acc = cached.get("account") if isinstance(cached, dict) else None
-    if not isinstance(acc, dict) and cfg.get("serverUrl") and cfg.get("accountToken"):
-        res = sync_with_server(data_dir, model_name=model_name, ls_snapshot=ls_snap, is_turn_sync=False, timeout=2.0)
-        acc = res.get("account") if isinstance(res.get("account"), dict) else None
-    else:
-        acc = overlay_local_ls_on_account(acc, ls_snap)
+    # Emit start on first model call of a turn, step on tool-result follow-ups
+    append_turn_event(
+        data_dir,
+        {
+            "type": "start" if inv_num == 0 else "step",
+            "bucket": bucket,
+            "modelName": model_name,
+            "convId": conv_id,
+            "ts": time.time(),
+        },
+    )
 
-    if not isinstance(acc, dict):
+    if not str(cfg.get("accountToken") or "").strip():
         return {}
 
-    decision = evaluate_policy(acc, model_name, is_subagent_heavy=False)
-    action = decision.get("action")
+    local_state = load_json(data_dir / "local-state.json", None)
+    if not isinstance(local_state, dict):
+        if str(cfg.get("offlineBehavior") or "use_cache") == "fail_closed":
+            return {
+                "injectSteps": [{"errorMessage": {"userMessage": "⛔ Family Quota Guard: нет кэшированного состояния сервера (fail_closed)."}}],
+                "terminationBehavior": "terminate",
+            }
+        return {}
+
+    if _is_foreign_google_account(data_dir, local_state):
+        return {}
+
+    decision = _lookup_policy(local_state, model_name, is_subagent_heavy=False)
+    action = str(decision.get("action") or "allow")
     if action == "block":
         return {
             "injectSteps": [{"errorMessage": {"userMessage": str(decision.get("reason") or "Лимит исчерпан.")}}],
             "terminationBehavior": "terminate",
         }
-    if action == "warn":
+    if action == "warn" and inv_num == 0:
         tb = str(decision.get("thresholdBucket") or "warn")
-        bucket = str(decision.get("bucket") or classify_bucket(model_name))
         if _should_emit_warning(data_dir, conv_id, bucket, tb):
             return {
                 "injectSteps": [
@@ -145,84 +139,46 @@ def handle_pre_invocation(data_dir: Path, payload: dict[str, Any], cfg: dict[str
     return {}
 
 
-def _sync_after_turn(data_dir: Path, payload: dict[str, Any], *, is_stop: bool) -> dict[str, Any]:
+def handle_stop(data_dir: Path, payload: dict[str, Any]) -> dict[str, Any]:
     model_name = str(payload.get("modelName") or "")
     conv_id = str(payload.get("conversationId") or "")
     bucket = classify_bucket(model_name)
 
-    post_snap = probe_antigravity_ls(data_dir, force=True, allow_cli_weekly=True)
-    pre_snap = _load_pre_turn_snapshot(data_dir, conv_id)
-    pre_ts = float(pre_snap.get("ts") or 0.0) if isinstance(pre_snap, dict) else 0.0
-    deltas, any_nonzero = compute_ls_deltas(pre_snap, post_snap)
-
-    err_text = f"{payload.get('terminationReason') or ''} {payload.get('error') or ''}".lower()
-    b_ls = ((post_snap or {}).get("buckets") or {}).get(bucket) or {}
-    ls_exhausted = "remainingFraction" in b_ls and float(b_ls.get("remainingFraction", 1.0)) <= 0.002
-    phrase_exhausted = any(ph in err_text for ph in EXHAUSTED_PHRASES)
-    exhausted_bucket = bucket if (ls_exhausted or phrase_exhausted) else ""
-
-    if not any_nonzero and not exhausted_bucket:
-        meta = load_json(data_dir / "last-sync-meta.json", {})
-        dedup_sec = 5.0 if is_stop else 3.0
-        if isinstance(meta, dict) and (time.time() - float(meta.get("ts") or 0.0)) < dedup_sec:
-            return {}
-
-    sync_res = sync_with_server(
+    ensure_daemon_running(data_dir, PLUGIN_ROOT)
+    append_turn_event(
         data_dir,
-        model_name=model_name,
-        is_subagent_heavy=False,
-        is_turn_sync=True,
-        client_deltas=deltas,
-        client_pre_ts=pre_ts,
-        exhausted_bucket=exhausted_bucket,
-        ls_snapshot=post_snap,
-        timeout=3.5,
+        {
+            "type": "stop",
+            "bucket": bucket,
+            "modelName": model_name,
+            "convId": conv_id,
+            "ts": time.time(),
+        },
     )
-    # Only advance baseline once server acknowledged the sync; on timeout/offline keep baseline so delta is retried
-    if isinstance(sync_res, dict) and sync_res.get("online"):
-        _save_pre_turn_snapshot(data_dir, conv_id, post_snap)
-        if is_stop:
-            upd = sync_res.get("updateStatus") if isinstance(sync_res.get("updateStatus"), dict) else {}
-            conn = sync_res.get("connection") if isinstance(sync_res.get("connection"), dict) else {}
-            if upd.get("updateAvailable") and conn.get("autoUpdate") is not False:
-                try:
-                    from shared.updater import spawn_background_update
-                    spawn_background_update(data_dir, PLUGIN_ROOT)
-                except Exception:
-                    pass
     return {}
 
 
-def handle_post_invocation(data_dir: Path, payload: dict[str, Any]) -> dict[str, Any]:
-    return _sync_after_turn(data_dir, payload, is_stop=False)
+def handle_pre_tool_use(data_dir: Path, payload: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
+    if not str(cfg.get("accountToken") or "").strip():
+        return {"decision": "allow"}
+    local_state = load_json(data_dir / "local-state.json", None)
+    if not isinstance(local_state, dict) or _is_foreign_google_account(data_dir, local_state):
+        return {"decision": "allow"}
 
-
-def handle_stop(data_dir: Path, payload: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
-    return _sync_after_turn(data_dir, payload, is_stop=True)
-
-
-def handle_pre_tool_use(data_dir: Path, payload: dict[str, Any]) -> dict[str, Any]:
     tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
     args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
     sub_model = str(args.get("Model") or args.get("model") or payload.get("modelName") or "")
     if isinstance(args.get("Subagents"), list) and args["Subagents"]:
-        first_sub = args["Subagents"][0]
-        if isinstance(first_sub, dict) and (not sub_model or sub_model == "inherit"):
-            sub_model = str(first_sub.get("Model") or sub_model)
+        first = args["Subagents"][0]
+        if isinstance(first, dict) and (not sub_model or sub_model == "inherit"):
+            sub_model = str(first.get("Model") or sub_model)
     if sub_model == "inherit":
         sub_model = str(payload.get("modelName") or "")
     sub_heavy = is_heavy_model(sub_model)
 
-    cached = load_json(data_dir / "state-cache.json", {})
-    acc = cached.get("account") if isinstance(cached, dict) else None
-    ls_snap = load_json(data_dir / "ls-snapshot.json", None)
-    acc = overlay_local_ls_on_account(acc, ls_snap)
-    if not isinstance(acc, dict):
-        return {"decision": "allow"}
-
-    decision = evaluate_policy(acc, sub_model, is_subagent_heavy=sub_heavy)
+    decision = _lookup_policy(local_state, sub_model, is_subagent_heavy=sub_heavy)
     if decision.get("action") == "block":
-        return {"decision": "deny", "reason": str(decision.get("reason") or "Лимит субагента исчерпан.")}
+        return {"decision": "deny", "reason": str(decision.get("reason") or "Тяжёлый субагент заблокирован лимитом.")}
     return {"decision": "allow"}
 
 
@@ -246,16 +202,14 @@ def main() -> None:
         cfg = load_client_config(data_dir)
         if mode == "pre_invocation":
             out = handle_pre_invocation(data_dir, payload, cfg)
-        elif mode == "post_invocation":
-            out = handle_post_invocation(data_dir, payload)
         elif mode == "stop":
-            out = handle_stop(data_dir, payload, cfg)
+            out = handle_stop(data_dir, payload)
         elif mode == "pre_tool_use":
-            out = handle_pre_tool_use(data_dir, payload)
+            out = handle_pre_tool_use(data_dir, payload, cfg)
         else:
             out = {}
     except Exception:
-        out = {}
+        out = {"decision": "allow"} if mode == "pre_tool_use" else {}
 
     sys.stdout.write(json.dumps(out, ensure_ascii=False, separators=(",", ":")) + "\n")
     sys.stdout.flush()
